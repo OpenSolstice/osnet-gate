@@ -306,6 +306,7 @@ COMMON_SUBDIRS=		\
 	passmgmt	\
 	passwd		\
 	pathchk		\
+	pax		\
 	pbind		\
 	pcidb		\
 	pcidr		\

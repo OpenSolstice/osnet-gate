@@ -279,7 +279,6 @@ NODIRECT	^opt/SUNWonld
 # illumos.  These comments are not generated as part of the build, and
 # it seems wrong to rewrite them; ignore them instead.
 #
-NO_COMMENT	^usr/bin/pax
 NO_COMMENT	^usr/lib/amd64/libike\.so\.1
 NO_COMMENT	^usr/lib/fwflash/verify/ses-SUN\.so
 NO_COMMENT	^usr/lib/inet/amd64/in\.iked

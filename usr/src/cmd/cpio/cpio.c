@@ -32,6 +32,10 @@
  */
 
 /*
+ * Copyright (c) 2026 Luca De Pandis <git.69kft@slmail.me>
+ */
+
+/*
  * Portions of this source code were derived from Berkeley 4.3 BSD
  * under license from the Regents of the University of California.
  */
@@ -59,6 +63,10 @@
 #include <sys/mtio.h>
 #include <sys/fdio.h>
 #include "cpio.h"
+#ifdef PAX
+#include "pax.h"
+static bool pax_cpio_trailer;
+#endif
 #include <sys/acl.h>
 #include <sys/time.h>
 #include <sys/resource.h>
@@ -164,7 +172,9 @@ static int gethdr(void);
 static int getname(void);
 static void getpats(int largc, char **largv);
 static void ioerror(int dir);
+#ifndef PAX
 static int matched(void);
+#endif
 static int missdir(char *nam_p);
 static long mklong(short v[]);
 static void mkshort(short sval[], long v);
@@ -506,7 +516,6 @@ static ulong_t    SBlocks;	/* cumulative char count from short reads */
 static off_t	Max_offset = BIN_OFFSET_MAX;	/* largest file size */
 static off_t	Max_filesz;			/* from getrlimit */
 
-static uint_t	Savedev;
 
 static
 FILE	*Ef_p,			/* File pointer of pattern input file */
@@ -769,6 +778,16 @@ main(int argc, char **argv)
 
 		while ((i = getname()) != 0) {
 			if (i == 1) {
+#ifdef PAX
+				if ((Args & OCA) && pax_update &&
+				    !pax_newer(Gen.g_nam_p, SrcSt.st_mtim)) {
+					if (aclp != NULL) {
+						acl_free(aclp);
+						aclp = NULL;
+					}
+					continue;
+				}
+#endif
 				(void) file_out();
 				if (Atflag || SysAtflag) {
 					if (Gen.g_dirfd != -1) {
@@ -785,6 +804,9 @@ main(int argc, char **argv)
 			}
 		}
 		write_trail();
+#ifdef PAX
+		pax_volume_finish(Archive);
+#endif
 		break;
 	case OCp: /* PASS */
 		sl_preview_synonyms();
@@ -977,6 +999,11 @@ bfill(void)
 			eof = 0;
 			SBlocks += (ulong_t)rv;
 		}
+#ifdef PAX
+		/* Let the caller inspect the trailer before continuing. */
+		if (pax_volume_active())
+			break;
+#endif
 	} /* (Buffr.b_end_p - Buffr.b_in_p) <= Bufsize */
 
 	} else {			/* Dflag */
@@ -1136,6 +1163,11 @@ ckname(int flag)
 {
 	int	lastchar;
 	size_t	rename_bufsz = Max_namesz + 1;
+#ifdef PAX
+	struct stat member = { 0 };
+	char renamed[APATH + 1];
+	static bool skip_base;
+#endif
 
 	if (Hdr_type != TAR && Hdr_type != USTAR && Hdr_type != BAR) {
 		/* Re-visit tar size issues later */
@@ -1145,8 +1177,40 @@ ckname(int flag)
 		}
 	}
 
+#ifdef PAX
+	member.st_mtime = G_p->g_mtime;
+	if (!pax_select(G_p->g_attrfnam_p != NULL ? G_p->g_attrfnam_p :
+	    G_p->g_nam_p, Adir, G_p->g_attrfnam_p != NULL, &member))
+		return (F_SKIP);
+
+	if (pax_has_transforms) {
+		if (G_p->g_attrfnam_p == NULL) {
+			char *name = G_p->g_nam_p;
+
+			if (Args & OCt) {
+				if (!pax_rename(name, renamed, sizeof (renamed),
+				    false))
+					return (F_SKIP);
+			} else {
+				if (!pax_record_name(name, sizeof (renamed)))
+					return (F_SKIP);
+				(void) strlcpy(renamed, pax_member_name(name),
+				    sizeof (renamed));
+			}
+			if (strcmp(renamed, name) != 0) {
+				G_p->g_nam_p = e_strdup(E_EXIT, renamed);
+				G_p->g_namesz = strlen(renamed) + 1;
+			}
+		} else {
+			G_p->g_attrfnam_p = pax_member_name(G_p->g_attrfnam_p);
+			G_p->g_linktoattrfnam_p =
+			    pax_member_name(G_p->g_linktoattrfnam_p);
+		}
+	}
+#else
 	if (Pat_pp && !matched())
 		return (F_SKIP);
+#endif
 
 	/* rename interactively */
 	if ((Args & OCr) && !Adir && !G_p->g_rw_sysattr) {
@@ -1223,6 +1287,77 @@ ckname(int flag)
 			}
 		}
 	}
+#ifdef PAX
+	if (Args & OCt) {
+		char link[APATH + 1] = "";
+		bool hardlink = false;
+		const char *target = link;
+		const char *path = G_p->g_nam_p;
+		const char *attr = G_p->g_attrnam_p;
+
+		member.st_atime = -1;
+		member.st_size = G_p->g_filesz;
+		member.st_uid = G_p->g_uid;
+		member.st_gid = G_p->g_gid;
+		member.st_mode = G_p->g_mode;
+		member.st_dev = G_p->g_dev;
+		member.st_rdev = G_p->g_rdev;
+		member.st_ino = G_p->g_ino;
+		member.st_nlink = G_p->g_nlink;
+		if (S_ISDIR(member.st_mode))
+			member.st_nlink = 1;
+		if (attr != NULL) {
+			path = G_p->g_attrfnam_p;
+			if (G_p->g_attrparent_p != NULL)
+				attr = G_p->g_attrpath_p;
+		}
+		if (pax_list_custom()) {
+			char field[24];
+
+			(void) snprintf(field, sizeof (field),
+			    Hdr_type == ASC || Hdr_type == CRC ?
+			    "%06x" : "%06o", G_p->g_magic);
+			pax_add_xheader("magic", field, false);
+			(void) snprintf(field, sizeof (field), "%u",
+			    G_p->g_namesz);
+			pax_add_xheader("namesize", field, false);
+			(void) snprintf(field, sizeof (field), "%u",
+			    G_p->g_cksum);
+			pax_add_xheader("chksum", field, false);
+		}
+		if (S_ISLNK(member.st_mode) && member.st_size > 0 &&
+		    member.st_size < sizeof (link)) {
+			FILL(member.st_size);
+			(void) memcpy(link, Buffr.b_out_p, member.st_size);
+			link[member.st_size] = '\0';
+		}
+		if (pax_verbose && Hdr_type == CHR && member.st_nlink > 1 &&
+		    !Adir && !S_ISLNK(member.st_mode) &&
+		    G_p->g_attrnam_p == NULL) {
+			struct Lnk *first, *entry;
+
+			entry = add_lnk(&first);
+			hardlink = first != entry;
+			if (hardlink)
+				target = first->L_gen.g_nam_p;
+			pax_list_member(path, &member, target, hardlink, NULL,
+			    false);
+			if (first->L_cnt >= first->L_gen.g_nlink)
+				reclaim(first);
+		} else {
+			pax_list_member(path, &member, target, false, attr,
+			    G_p->g_rw_sysattr);
+		}
+		return (F_SKIP);
+	}
+	if (G_p->g_attrfnam_p == NULL) {
+		skip_base = pax_skip_existing(G_p->g_nam_p, &member);
+		if (skip_base)
+			pax_report_existing(G_p->g_nam_p);
+	}
+	if (skip_base)
+		return (F_SKIP);
+#endif
 	if (flag != 0 || Onecopy == 0) {
 		VERBOSE((Args & OCt), G_p->g_nam_p);
 	}
@@ -1377,7 +1512,14 @@ ckopts(long mask)
 		msg(ERR, "Cannot open \"%s\" to read patterns", Efil_p);
 	}
 
+#ifdef PAX
+	if (mask & OCI)
+		Archive = pax_volume_take_input();
+	if ((mask & OCI) && Archive < 0 &&
+	    (Archive = open(IOfil_p, O_RDONLY)) < 0) {
+#else
 	if ((mask & OCI) && (Archive = open(IOfil_p, O_RDONLY)) < 0) {
+#endif
 		msg(ERR, "Cannot open \"%s\" for input", IOfil_p);
 	}
 
@@ -1528,6 +1670,7 @@ creat_hdr(void)
 	int fullnamesize;
 	dev_t dev;
 	ino_t ino;
+	const struct stat *archive_stat;
 
 	ftype = SrcSt.st_mode & Ftype;
 	Adir = (ftype == S_IFDIR);
@@ -1664,30 +1807,19 @@ creat_hdr(void)
 			msg(EXT, "Impossible header type.");
 	}
 
-	if (Use_old_stat && (Gen.g_attrnam_p != NULL)) {
-		/*
-		 * When processing extended attributes, creat_hdr()
-		 * can get called multiple times which means that
-		 * SrcSt.st.st_dev would have gotten converted to
-		 * -Hodc format.  We should always use the original
-		 * device here as we need to be able to match on
-		 * the original device id from the file that was
-		 * previewed in sl_preview_synonyms().
-		 */
-		dev = Savedev;
-	} else {
-		dev = SrcSt.st_dev;
-	}
+	/*
+	 * Keep the original device and inode for synonym lookup. Several
+	 * headers can refer to the same attribute, and the ODC values lose
+	 * the high bits of the original ZFS device and inode numbers.
+	 */
+	dev = SrcSt.st_dev;
 	ino = SrcSt.st_ino;
-
-	if (Use_old_stat) {
-		SrcSt = *OldSt;
-	}
+	archive_stat = Use_old_stat ? OldSt : &SrcSt;
 
 	Gen.g_namesz = strlen(Gen.g_nam_p) + 1;
-	Gen.g_uid = SrcSt.st_uid;
-	Gen.g_gid = SrcSt.st_gid;
-	Gen.g_dev = SrcSt.st_dev;
+	Gen.g_uid = archive_stat->st_uid;
+	Gen.g_gid = archive_stat->st_gid;
+	Gen.g_dev = archive_stat->st_dev;
 
 	if (Use_old_stat) {
 		/* -Hodc */
@@ -1710,15 +1842,15 @@ creat_hdr(void)
 		Gen.g_ino = SrcSt.st_ino;
 	}
 
-	Gen.g_mode = SrcSt.st_mode;
-	Gen.g_mtime = SrcSt.st_mtime;
+	Gen.g_mode = archive_stat->st_mode;
+	Gen.g_mtime = archive_stat->st_mtime;
 	Gen.g_nlink = Adir ? SrcSt.st_nlink : sl_numlinks(dev, ino, ftype);
 
 	if (ftype == S_IFREG || ftype == S_IFLNK)
 		Gen.g_filesz = (off_t)SrcSt.st_size;
 	else
 		Gen.g_filesz = (off_t)0;
-	Gen.g_rdev = SrcSt.st_rdev;
+	Gen.g_rdev = archive_stat->st_rdev;
 	return (1);
 }
 
@@ -1797,6 +1929,9 @@ creat_lnk(int dirfd, char *name1_p, char *name2_p)
 			}
 		}
 		if (Args & OCv) {
+#ifdef PAX
+			VERBOSE((Args & OCv), newname);
+#else
 			(void) fprintf(Err_p,
 			    gettext("%s%s%s linked to %s%s%s\n"), newname,
 			    (attrname == NULL) ? "" : gettext(" attribute "),
@@ -1804,6 +1939,7 @@ creat_lnk(int dirfd, char *name1_p, char *name2_p)
 			    (attrname == NULL) ? fromname : newname,
 			    (attrname == NULL) ? "" : gettext(" attribute "),
 			    (attrname == NULL) ? "" : name1_p);
+#endif
 		} else {
 			VERBOSE((Args & (OCv | OCV)), newname);
 		}
@@ -3431,6 +3567,13 @@ file_in(void)
 	 * Links are handled further down in this function.
 	 */
 
+#ifdef PAX
+	if (Args & OCt) {
+		(void) ckname(1);
+		data_in(P_SKIP);
+		return;
+	}
+#endif
 	proc_file = ckname(0);
 
 	if (proc_file == F_SKIP && G_p->g_nlink == 1) {
@@ -3773,6 +3916,17 @@ file_out(void)
 			return (0); /* don't process data yet */
 		}
 	}
+#ifdef PAX
+	if (Hdr_type == CHR && tl_p != l_p && G_p->g_attrnam_p == NULL &&
+	    !Aspec && !S_ISLNK(G_p->g_mode)) {
+		G_p->g_filesz = 0;
+		write_hdr(ARCHIVE_NORMAL, (off_t)0);
+		VERBOSE((Args & OCv), G_p->g_nam_p);
+		if (cleanup)
+			reclaim(l_p);
+		return (0);
+	}
+#endif
 	if (Onecopy && G_p->g_attrnam_p == NULL) {
 		tl_p = l_p;
 		while (tl_p->L_lnk_p != NULL) {
@@ -4190,6 +4344,11 @@ file_pass(void)
 	int size;
 	int cwd;
 	char *lfrom, *lto;
+#ifdef PAX
+	const char *output;
+	const char *linkpath = pax_copy_keyword("linkpath");
+	bool link_source = linkpath == NULL || !issymlink;
+#endif
 
 	G_p = &Gen;
 
@@ -4204,9 +4363,52 @@ file_pass(void)
 		G_p->g_nam_p++;
 	}
 
+#ifdef PAX
+	output = pax_copy_keyword("path");
+	if (output == NULL)
+		output = pax_member_name(G_p->g_attrfnam_p == NULL ?
+		    save_name : G_p->g_attrfnam_p);
+	while (*output == '/')
+		output++;
+	if (*output == '\0' ||
+	    (size_t)(Full_p - Fullnam_p) + strlen(output) >= APATH) {
+		msg(ERR, "%s: destination pathname too long", save_name);
+		return (FILE_PASS_ERR);
+	}
+	(void) strcpy(Full_p, output);
+	if (pax_skip_existing(Fullnam_p, &SrcSt)) {
+		if (G_p->g_attrnam_p == NULL)
+			pax_report_existing(Fullnam_p);
+		return (FILE_LINKED);	/* The caller also skips attributes. */
+	}
+
+	if (G_p->g_attrnam_p == NULL) {
+		const char *uid = pax_copy_keyword("uid");
+		const char *gid = pax_copy_keyword("gid");
+		const char *uname = pax_copy_keyword("uname");
+		const char *gname = pax_copy_keyword("gname");
+		const char *maj = pax_copy_keyword("SUN.devmajor");
+		const char *min = pax_copy_keyword("SUN.devminor");
+		struct passwd *pw = uname == NULL ? NULL : getpwnam(uname);
+		struct group *gr = gname == NULL ? NULL : getgrnam(gname);
+
+		if (pw != NULL)
+			G_p->g_uid = pw->pw_uid;
+		else if (uid != NULL)
+			G_p->g_uid = strtoul(uid, NULL, 10);
+		if (gr != NULL)
+			G_p->g_gid = gr->gr_gid;
+		else if (gid != NULL)
+			G_p->g_gid = strtoul(gid, NULL, 10);
+		if (maj != NULL || min != NULL)
+			G_p->g_rdev = makedev(maj == NULL ? major(G_p->g_rdev) :
+			    strtoul(maj, NULL, 10), min == NULL ?
+			    minor(G_p->g_rdev) : strtoul(min, NULL, 10));
+	}
+#else
 	(void) strcpy(Full_p, (G_p->g_attrfnam_p == NULL) ?
 	    G_p->g_nam_p : G_p->g_attrfnam_p);
-
+#endif
 	if (G_p->g_attrnam_p == NULL) {
 		G_p->g_passdirfd = open_dir(Fullnam_p);
 
@@ -4266,7 +4468,11 @@ file_pass(void)
 				existingfile = Symlnk_p;
 			}
 
+#ifdef PAX
+			if (G_p->g_attrnam_p == NULL && link_source) {
+#else
 			if (G_p->g_attrnam_p == NULL) {
+#endif
 				if (creat_lnk(G_p->g_passdirfd,
 				    existingfile, Fullnam_p) == 0) {
 					return (FILE_LINKED);
@@ -4290,6 +4496,13 @@ file_pass(void)
 		(void) missdir(Fullnam_p);
 		*(Symlnk_p + size) = '\0';
 
+#ifdef PAX
+		if (linkpath != NULL &&
+		    strlcpy(Symlnk_p, linkpath, MAXPATHLEN + 1) > MAXPATHLEN) {
+			msg(ERR, "%s: link target too long", save_name);
+			return (FILE_PASS_ERR);
+		}
+#endif
 		if (symlink(Symlnk_p, Fullnam_p) < 0) {
 			if (errno == EEXIST) {
 				if (openout(G_p->g_passdirfd) < 0) {
@@ -4312,7 +4525,11 @@ file_pass(void)
 					    "Error during chown() of \"%s\"",
 					    Fullnam_p);
 				}
-			} else if ((lchown(Fullnam_p, (int)G_p->g_uid,
+			} else if (
+#ifdef PAX
+			    pax_preserve_owner &&
+#endif
+			    (lchown(Fullnam_p, (int)G_p->g_uid,
 			    (int)G_p->g_gid) < 0) && privileged) {
 				msg(ERRN,
 				    "Error during chown() of \"%s\"",
@@ -4350,8 +4567,26 @@ file_pass(void)
 			} else {
 				/* We are not linking an attribute */
 
+#ifdef PAX
+				const char *first = pax_copy_keyword("path");
+
+				if (first == NULL)
+					first = pax_member_name(
+					    l_p->L_gen.g_nam_p);
+
+				while (*first == '/')
+					first++;
+				if (strlcpy(Lnkend_p, first,
+				    APATH - (Lnkend_p - Lnknam_p)) >=
+				    APATH - (Lnkend_p - Lnknam_p)) {
+					msg(ERR, "%s: pathname too long",
+					    first);
+					return (FILE_PASS_ERR);
+				}
+#else
 				(void) strcpy(Lnkend_p, l_p->L_gen.g_nam_p);
 				(void) strcpy(Full_p, tl_p->L_gen.g_nam_p);
+#endif
 				lfrom = Lnknam_p;
 				lto = Fullnam_p;
 			}
@@ -4635,6 +4870,10 @@ gethdr(void)
 	}
 	if (Hdr_type == NONE) {
 		Hdr_type = hit;
+#ifdef PAX
+		pax_archive_format(hit == BIN ? "Binary CPIO format archive" :
+		    "ASCII CPIO format archive");
+#endif
 		switch (Hdr_type) {
 		case BIN:
 			if (bswap)
@@ -5018,7 +5257,10 @@ gethdr(void)
 static int
 getname(void)
 {
-	int goodfile = 0, lastchar, err;
+	int goodfile = 0, err;
+#ifndef PAX
+	int lastchar;
+#endif
 	char *s;
 	char *dir;
 
@@ -5028,6 +5270,26 @@ getname(void)
 	while (!goodfile) {
 		err = 0;
 
+#ifdef PAX
+		unsigned short len;
+		int dereference;
+
+		if ((dereference = fgetc(In_p)) == EOF) {
+			s = NULL;
+		} else {
+			if (fread(&len, sizeof (len), 1, In_p) != 1 ||
+			    len == 0 || len > APATH ||
+			    fread(Nam_p, 1, len, In_p) != len)
+				msg(EXT, "Cannot read pax file list.");
+			Nam_p[len] = '\0';
+			s = Gen.g_nam_p = Nam_p;
+			issymlink = 0;
+			if (dereference)
+				Args |= OCL;
+			else
+				Args &= ~OCL;
+		}
+#else
 		while ((s = fgets(Gen.g_nam_p, APATH+1, In_p)) != NULL) {
 			lastchar = strlen(s) - 1;
 			issymlink = 0;
@@ -5050,6 +5312,7 @@ getname(void)
 			}
 		}
 
+#endif
 		if (s == NULL) {
 			if (Gen.g_dirfd != -1) {
 				(void) close(Gen.g_dirfd);
@@ -5318,6 +5581,7 @@ ioerror(int dir)
  * returns), return 0 if -f was not specified, else return != 0.
  */
 
+#ifndef PAX
 static int
 matched(void)
 {
@@ -5350,6 +5614,7 @@ matched(void)
 	}
 	return (Args & OCf); /* not matched */
 }
+#endif
 
 /*
  * missdir: Create missing directories for files.
@@ -5746,9 +6011,15 @@ openout(int dirfd)
 					    (G_p->g_attrnam_p == NULL) ?
 					    "" : nam_p);
 				}
+#ifdef PAX
+			} else if (pax_preserve_owner &&
+			    fchownat(dirfd, get_component(nam_p), G_p->g_uid,
+			    G_p->g_gid, AT_SYMLINK_NOFOLLOW) < 0) {
+#else
 			} else if ((fchownat(dirfd, get_component(nam_p),
 			    (int)G_p->g_uid, (int)G_p->g_gid,
 			    AT_SYMLINK_NOFOLLOW) < 0) && privileged) {
+#endif
 				msg(ERRN,
 				    "Error during chown() of \"%s%s%s\"",
 				    (G_p->g_attrnam_p == NULL) ?
@@ -6272,7 +6543,13 @@ rstfiles(int over, int dirfd)
 				    gettext(" Attribute "),
 				    (G_p->g_attrnam_p == NULL) ? "" : onam_p);
 			}
-		} else {
+		}
+#ifdef PAX
+		else if (pax_preserve_owner)
+#else
+		else
+#endif
+		{
 			if ((fchownat(dirfd, get_component(onam_p),
 			    G_p->g_uid, G_p->g_gid,
 			    AT_SYMLINK_NOFOLLOW) < 0) && privileged) {
@@ -6286,10 +6563,42 @@ rstfiles(int over, int dirfd)
 			}
 		}
 
+#ifdef PAX
+		if ((Args & OCm) || ((Args & OCp) && pax_read_atime)) {
+			struct timespec times[2] = {
+				{ .tv_nsec = UTIME_OMIT },
+				{ .tv_nsec = UTIME_OMIT }
+			};
+
+			if (Args & OCm) {
+				if (Args & OCp)
+					times[1] = SrcSt.st_mtim;
+				else
+					times[1] = (struct timespec) {
+						.tv_sec = G_p->g_mtime
+					};
+			}
+			if ((Args & OCp) && pax_read_atime)
+				times[0] = SrcSt.st_atim;
+			if ((Args & OCp) && G_p->g_attrnam_p == NULL) {
+				const char *mtime = pax_copy_keyword("mtime");
+				const char *atime = pax_copy_keyword("atime");
+
+				if (mtime != NULL && (Args & OCm))
+					times[1] = pax_parse_time(mtime);
+				if (atime != NULL && pax_read_atime)
+					times[0] = pax_parse_time(atime);
+			}
+			if (utimensat(dirfd, get_component(onam_p), times,
+			    AT_SYMLINK_NOFOLLOW) < 0)
+				msg(ERRN, "Cannot set times on \"%s\"", onam_p);
+		}
+#else
 		if (Args & OCm) {
 			set_tym(dirfd, get_component(onam_p),
 			    G_p->g_mtime, G_p->g_mtime);
 		}
+#endif
 
 		/* Acl was not set, so we must chmod */
 		if (!acl_is_set) {
@@ -6304,12 +6613,22 @@ rstfiles(int over, int dirfd)
 			 * open and don't have a valid Ofile
 			 * for.
 			 */
+#ifdef PAX
+			orig_mask = umask(0);
+			(void) umask(orig_mask);
+			new_mask = G_p->g_mode;
+			if (!pax_preserve_mode)
+				new_mask &= ~orig_mask;
+			if (!pax_preserve_owner)
+				new_mask &= ~(S_ISUID | S_ISGID);
+#else
 			if (privileged) {
 				new_mask = G_p->g_mode;
 			} else {
 				orig_mask = umask(0);
 				new_mask = G_p->g_mode & ~orig_mask;
 			}
+#endif
 
 			if (G_p->g_attrnam_p != NULL) {
 				error = fchmod(Ofile, new_mask);
@@ -6327,9 +6646,11 @@ rstfiles(int over, int dirfd)
 				    gettext(" Attribute "),
 				    (G_p->g_attrnam_p == NULL) ? "" : onam_p);
 			}
+#ifndef PAX
 			if (!privileged) {
 				(void) umask(orig_mask);
 			}
+#endif
 		}
 	}
 
@@ -6360,6 +6681,13 @@ scan4trail(void)
 	G_p = NULL;
 	while (gethdr()) {
 		G_p = &Gen;
+#ifdef PAX
+		if (pax_update && Gen.g_attrnam_p == NULL) {
+			struct timespec mtime = { Gen.g_mtime, -1 };
+
+			pax_record_mtime(Gen.g_nam_p, mtime);
+		}
+#endif
 		data_in(P_SKIP);
 	}
 	off1 = Buffr.b_cnt;
@@ -6687,6 +7015,11 @@ setup(int largc, char **largv)
 	if (Error_cnt)
 		usage(); /* exits! */
 	if (Args & (OCi | OCo)) {
+#ifdef PAX
+		if (Args & OCo)
+			pax_volume_start(Archive,
+			    IOfil_p == NULL ? "-" : IOfil_p);
+#endif
 		if (!Dflag) {
 			if (Args & (OCB | OCC)) {
 				if (g_init(&Device, &Archive) < 0)
@@ -7113,8 +7446,13 @@ verbose(char *nam_p)
 		}
 		(void) printf("\n");
 	} else if ((Args & OCt) || (Args & OCv)) {
+#ifdef PAX
+		str_fprintf(stderr, name_fmt, name, attribute);
+		(void) fputc('\n', stderr);
+#else
 		str_fprintf(Out_p, name_fmt, name, attribute);
 		(void) fputc('\n', Out_p);
+#endif
 	} else { /* OCV */
 		(void) fputc('.', Out_p);
 		if (Verbcnt++ >= 49) { /* start a new line of dots */
@@ -7140,6 +7478,15 @@ write_hdr(int arcflag, off_t len)
 	uid_t uid;
 	gid_t gid;
 	const char warnfmt[] = "%s%s%s : %s";
+	const char *name = G_p->g_nam_p;
+	uint_t namesz = G_p->g_namesz;
+
+#ifdef PAX
+	if (!pax_cpio_trailer && G_p->g_attrnam_p == NULL) {
+		name = pax_member_name(G_p->g_nam_p);
+		namesz = strlen(name) + 1;
+	}
+#endif
 
 	switch (arcflag) {
 	case ARCHIVE_ACL:
@@ -7244,7 +7591,7 @@ write_hdr(int arcflag, off_t len)
 	case CHR:
 	case ASC:
 	case CRC:
-		cnt = Hdrsz + G_p->g_namesz;
+		cnt = Hdrsz + namesz;
 		break;
 	case TAR:
 		/*FALLTHROUGH*/
@@ -7273,9 +7620,9 @@ write_hdr(int arcflag, off_t len)
 			min = 0;
 		Hdr.h_rdev = TO_SVR3(maj, min);
 		mkshort(Hdr.h_mtime, (long)G_p->g_mtime);
-		Hdr.h_namesize = (short)G_p->g_namesz;
+		Hdr.h_namesize = (short)namesz;
 		mkshort(Hdr.h_filesize, (long)len);
-		(void) strcpy(Hdr.h_name, G_p->g_nam_p);
+		(void) strcpy(Hdr.h_name, name);
 		(void) memcpy(Buffr.b_in_p, &Hdr, cnt);
 		break;
 	case CHR:
@@ -7288,8 +7635,8 @@ write_hdr(int arcflag, off_t len)
 		    G_p->g_magic, G_p->g_dev, G_p->g_ino, mode,
 		    uid, gid, G_p->g_nlink,
 		    (unsigned short)(G_p->g_rdev & 0xffff),
-		    G_p->g_mtime, G_p->g_namesz, len,
-		    G_p->g_nam_p);
+		    G_p->g_mtime, namesz, len,
+		    name);
 		break;
 	case ASC:
 	case CRC:
@@ -7304,7 +7651,7 @@ write_hdr(int arcflag, off_t len)
 		    G_p->g_nlink, G_p->g_mtime, (uint_t)len,
 		    major(G_p->g_dev), minor(G_p->g_dev),
 		    major(G_p->g_rdev), minor(G_p->g_rdev),
-		    G_p->g_namesz, G_p->g_cksum, G_p->g_nam_p);
+		    namesz, G_p->g_cksum, name);
 		break;
 	case USTAR:
 		Thdr_p = (union tblock *)Buffr.b_in_p;
@@ -7358,8 +7705,8 @@ write_hdr(int arcflag, off_t len)
 	case TAR:
 		Thdr_p = (union tblock *)Buffr.b_in_p;
 		(void) memset(Thdr_p, 0, TARSZ);
-		(void) strncpy(Thdr_p->tbuf.t_name, G_p->g_nam_p,
-		    G_p->g_namesz);
+		(void) strncpy(Thdr_p->tbuf.t_name, name,
+		    namesz);
 		(void) sprintf(Thdr_p->tbuf.t_mode, "%07o ", mode);
 		(void) sprintf(Thdr_p->tbuf.t_uid, "%07" _PRIoID " ", uid);
 		(void) sprintf(Thdr_p->tbuf.t_gid, "%07" _PRIoID " ", gid);
@@ -7430,7 +7777,13 @@ write_trail(void)
 		Gen.g_namesz = strlen("TRAILER!!!") + 1;
 		(void) strcpy(Gen.g_nam_p, "TRAILER!!!");
 		G_p = &Gen;
+#ifdef PAX
+		pax_cpio_trailer = true;
+#endif
 		write_hdr(ARCHIVE_NORMAL, (off_t)0);
+#ifdef PAX
+		pax_cpio_trailer = false;
+#endif
 		break;
 	case TAR:
 	/*FALLTHROUGH*/
@@ -7952,6 +8305,10 @@ g_read(int devtype, int fdes, char *buf, unsigned nbytes)
 		return (-1);
 	}
 
+#ifdef PAX
+	if (pax_volume_active())
+		return (pax_volume_read(fdes, buf, nbytes));
+#endif
 	rv = read(fdes, buf, nbytes);
 
 	/* st devices return 0 when no space left */
@@ -7985,6 +8342,9 @@ g_write(int devtype, int fdes, char *buf, unsigned nbytes)
 		return (-1);
 	}
 
+#ifdef PAX
+	return (pax_volume_write(fdes, buf, nbytes));
+#endif
 	rv = write(fdes, buf, nbytes);
 
 	/* st devices return 0 when no more space left */
@@ -8396,7 +8756,6 @@ xattrs_out(int (*func)())
 		}
 
 		if (Use_old_stat) {
-			Savedev = SrcSt.st_dev;
 			OldSt = convert_to_old_stat(&SrcSt,
 			    Gen.g_nam_p, Gen.g_attrnam_p);
 
@@ -8584,6 +8943,13 @@ prepare_xattr_hdr(
 	int			complen;	/* length of pathing section */
 	int			linklen;	/* length of link section */
 	int			attrnames_index; /* attrnames starting index */
+	char			*linkfile = linkinfo == NULL ? NULL :
+				    linkinfo->L_gen.g_attrfnam_p;
+
+#ifdef PAX
+	filename = pax_member_name(filename);
+	linkfile = pax_member_name(linkfile);
+#endif
 
 	/*
 	 * Release previous buffer if any.
@@ -8615,7 +8981,7 @@ prepare_xattr_hdr(
 		/*
 		 * Again add space for two nulls
 		 */
-		linkstringlen = strlen(linkinfo->L_gen.g_attrfnam_p) +
+		linkstringlen = strlen(linkfile) +
 		    strlen(linkinfo->L_gen.g_attrnam_p) + 2;
 		linklen = linkstringlen + sizeof (struct xattr_buf);
 		len += linklen;
@@ -8691,9 +9057,9 @@ prepare_xattr_hdr(
 
 		(void) sprintf(tptr->h_namesz, "%0*d",
 		    sizeof (tptr->h_namesz) - 1, linkstringlen);
-		(void) strcpy(tptr->h_names, linkinfo->L_gen.g_attrfnam_p);
+		(void) strcpy(tptr->h_names, linkfile);
 		(void) strcpy(
-		    &tptr->h_names[strlen(linkinfo->L_gen.g_attrfnam_p) + 1],
+		    &tptr->h_names[strlen(linkfile) + 1],
 		    linkinfo->L_gen.g_attrnam_p);
 		tptr->h_typeflag = typeflag;
 	}
@@ -9478,6 +9844,33 @@ sl_preview_synonyms(void)
 		msg(EXTN, "cannot fdopen tmpfile %s", tmpfname);
 	}
 
+#ifdef PAX
+	bool dereference;
+	while (pax_next_file(buf, sizeof (buf), &dereference)) {
+		unsigned short len;
+		struct stat sb;
+
+		s = buf;
+		while (s[0] == '.' && s[1] == '/') {
+			s += 2;
+			while (*s == '/')
+				s++;
+		}
+		chop_endslashes(s);
+		if (*s == '\0')
+			s = ".";
+		if (!pax_record_name(s, APATH))
+			continue;
+		len = strlen(s);
+		if (fputc(dereference, tmpfile) == EOF ||
+		    fwrite(&len, sizeof (len), 1, tmpfile) != 1 ||
+		    fwrite(s, 1, len, tmpfile) != len)
+			msg(EXTN, "Cannot write pax file list.");
+		if (dereference)
+			Args |= OCL;
+		else
+			Args &= ~OCL;
+#else
 	while ((s = fgets(buf, APATH+1, In_p)) != NULL) {
 		size_t lastchar;
 		struct stat sb;
@@ -9503,6 +9896,7 @@ sl_preview_synonyms(void)
 			}
 		}
 
+#endif
 		if (lstat(s, &sb) < 0) {
 			continue;
 		}

@@ -24,6 +24,7 @@
  * Copyright 2015 Joyent, Inc.
  * Copyright (c) 2016 by Delphix. All rights reserved.
  * Copyright 2025 Oxide Computer Company
+ * Copyright (c) 2026 Luca De Pandis <git.69kft@slmail.me
  */
 
 /*	Copyright (c) 1983, 1984, 1985, 1986, 1987, 1988, 1989 AT&T	*/
@@ -88,6 +89,9 @@ extern int defcntl();
 #include <sys/tsol/label_macro.h>
 
 #include "getresponse.h"
+#ifdef PAX
+#include "pax.h"
+#endif
 /*
  * Source compatibility
  */
@@ -386,6 +390,9 @@ struct xtar_hdr {
 			*x_linkpath,	/* Path for a hard/symbolic link */
 			*x_path;	/* Path of file */
 	timestruc_t	x_mtime;	/* Seconds and nanoseconds */
+#ifdef PAX
+	timestruc_t	x_atime;
+#endif
 } Xtarhdr;
 
 static
@@ -405,7 +412,7 @@ struct linkbuf {
 	ino_t	inum;
 	dev_t	devnum;
 	int	count;
-	char	pathname[MAXNAM+1];	/* added 1 for last NULL */
+	char	pathname[PATH_MAX+1];	/* added 1 for last NULL */
 	char	attrname[MAXNAM+1];
 	struct	linkbuf *nextp;
 } *ihead;
@@ -432,7 +439,14 @@ static void closevol(void);
 static void copy(void *dst, void *src);
 static int convtoreg(off_t);
 static void delete_target(int fd, char *comp, char *namep);
-static void doDirTimes(char *name, timestruc_t modTime);
+typedef struct {
+	timestruc_t mtime;
+#ifdef PAX
+	timestruc_t atime;
+#endif
+} tar_times_t;
+
+static void doDirTimes(char *name, tar_times_t);
 static void done(int n);
 static void dorep(char *argv[]);
 static void dotable(char *argv[]);
@@ -458,7 +472,7 @@ static int putfile(char *longname, char *shortname, char *parent,
     attr_data_t *attrinfo, int filetype, int lev, int symlink_lev);
 static void readtape(char *buffer);
 static void seekdisk(blkcnt_t blocks);
-static void setPathTimes(int dirfd, char *path, timestruc_t modTime);
+static void setPathTimes(int dirfd, char *path, tar_times_t);
 static void setbytes_to_skip(struct stat *st, int err);
 static void splitfile(char *longname, int ifd, char *name,
 	char *prefix, int filetype);
@@ -497,18 +511,35 @@ static char *getname(gid_t);
 static char *getgroup(gid_t);
 static int checkf(char *name, int mode, int howmuch);
 static int writetbuf(char *buffer, int n);
+#ifdef PAX
+static void
+pax_tar_verbose(const char *path, const char *attribute, bool system)
+{
+	if (!pax_verbose)
+		return;
+	if (attribute == NULL)
+		(void) fprintf(stderr, "%s\n", path);
+	else
+		(void) fprintf(stderr, gettext("%s%s attribute %s\n"), path,
+		    system ? gettext(" system") : "", attribute);
+}
+#endif
 static int wantit(char *argv[], char **namep, char **dirp, char **comp,
     attr_data_t **attrinfo);
 static void append_ext_attr(char *shortname, char **secinfo, int *len);
 static int get_xdata(void);
+#ifdef PAX
+static void pax_global_headers(bool);
+static int pax_override_headers(bool);
+#endif
 static void gen_num(const char *keyword, const u_longlong_t number);
 static void gen_date(const char *keyword, const timestruc_t time_value);
 static void gen_string(const char *keyword, const char *value);
-static void get_xtime(char *value, timestruc_t *xtime);
+static void get_xtime(const char *value, timestruc_t *xtime);
 static int chk_path_build(char *name, char *longname, char *linkname,
     char *prefix, char type, int filetype);
 static int gen_utf8_names(const char *filename);
-static int utf8_local(char *option, char **Xhdr_ptrptr, char *target,
+static int utf8_local(const char *option, char **Xhdr_ptrptr, char *target,
     const char *src, int max_val);
 static int local_utf8(char **Xhdr_ptrptr, char *target, const char *src,
     iconv_t iconv_cd, int xhdrflg, int max_val);
@@ -659,6 +690,12 @@ static boolean_t debug_output = B_FALSE;
 #define	_X_XHDR		0x1000	/* Bit flag that determines whether 'X' */
 				/* typeflag was followed by 'A' or non 'A' */
 				/* typeflag. */
+#ifdef PAX
+#define	_X_POSIX	0x2000	/* POSIX per-file header present */
+#define	_X_METADATA	0x4000	/* other per-file extended keywords */
+static char *pax_link_target;
+static const char *pax_holes_output;
+#endif
 #define	_X_LAST		0x40000000
 
 #define	PID_MAX_DIGITS		(10 * sizeof (pid_t) / 4)
@@ -955,8 +992,10 @@ main(int argc, char *argv[])
 		    "the global zone.\n"));
 		usage();
 	}
+#ifndef PAX
 	if (cflag && *argv == NULL)
 		fatal(gettext("Missing filenames"));
+#endif
 	if (usefile == NULL)
 		fatal(gettext("device argument required"));
 
@@ -1109,6 +1148,11 @@ main(int argc, char *argv[])
 		mt_dev = stbuf.st_dev;
 		mt_devtype = stbuf.st_mode & S_IFMT;
 		NotTape = !istape(mt, mt_devtype);
+#ifdef PAX
+		pax_volume_start(mt, usefile);
+		if (pax_volume_active())
+			NotTape = 0;
+#endif
 
 		if (rflag && !cflag && (mt_devtype == S_IFIFO))
 			fatal(gettext("cannot append to pipe or FIFO."));
@@ -1118,6 +1162,9 @@ main(int argc, char *argv[])
 			gettext("Suppressing absolute pathnames\n"));
 		if (cflag && compress_opt != NULL)
 			comp_pid = compress_file();
+#ifdef PAX
+		vfile = stderr;
+#endif
 		dorep(argv);
 		if (rflag && !cflag && (compress_opt != NULL))
 			compress_back();
@@ -1156,6 +1203,16 @@ main(int argc, char *argv[])
 				}
 			}
 		}
+#ifdef PAX
+		if ((mt = pax_volume_take_input()) >= 0) {
+			union hblock *record = realloc(tbuf, PAX_VOLUME_RECORD);
+
+			if (record == NULL)
+				vperror(1, "archive buffer");
+			tbuf = record;
+			NotTape = 0;
+		} else
+#endif
 		if (strcmp(usefile, "-") == 0) {
 			mt = dup(0);
 			++bflag;
@@ -1165,7 +1222,9 @@ main(int argc, char *argv[])
 			vperror(1, "%s", usefile);
 
 		/* Decompress if the file is compressed */
-
+#ifdef PAX
+		if (!pax_volume_active())
+#endif
 		if (strcmp(usefile, "-") != 0) {
 			check_compression();
 			if (compress_opt != NULL)
@@ -1182,6 +1241,9 @@ main(int argc, char *argv[])
 				(void) printf(gettext(
 				    "Suppressing absolute pathnames.\n"));
 
+#ifdef PAX
+			vfile = stderr;
+#endif
 			doxtract(argv);
 		} else if (tflag)
 			dotable(argv);
@@ -1267,29 +1329,64 @@ usage(void)
 static void
 dorep(char *argv[])
 {
-	char *cp, *cp2, *p;
-	char wdir[PATH_MAX+2], tempdir[PATH_MAX+2], *parent;
+	char *cp, *cp2;
+#ifndef PAX
+	char *p;
+	char wdir[PATH_MAX+2];
+#endif
+	char tempdir[PATH_MAX+2], *parent;
 	char file[PATH_MAX*2], origdir[PATH_MAX+1];
+#ifndef PAX
 	FILE *fp = (FILE *)NULL;
+#endif
 	int archtype;
-	int ret;
-
+	int ret = 0;
+#ifdef PAX
+	bool dereference;
+	char member[PATH_MAX];
+	struct stat source;
+	bool reset_atime;
+#endif
 
 	if (!cflag) {
 		xhdr_flgs = 0;
 		getdir();			/* read header for next file */
 		if (Xhdrflag > 0) {
+#ifdef PAX
+			if ((!Eflag) || (pax_posix_header !=
+			    (dblock.dbuf.typeflag == 'x' ||
+			    dblock.dbuf.typeflag == 'g')))
+#else
 			if (!Eflag)
+#endif
 				fatal(gettext("Archive contains extended"
 				    " header.  -E flag required.\n"));
 			ret = get_xdata();	/* Get extended header items */
 						/*   and regular header */
 		} else {
+#ifdef PAX
+			if (Eflag && !endtape())
+#else
 			if (Eflag)
+#endif
 				fatal(gettext("Archive contains no extended"
 				    " header.  -E flag not allowed.\n"));
 		}
 		while (!endtape()) {		/* changed from a do while */
+#ifdef PAX
+			if (pax_update && dblock.dbuf.typeflag != 'A' &&
+			    dblock.dbuf.typeflag != _XATTR_HDRTYPE) {
+				char *name, *dir, *component;
+				struct timespec mtime = {
+					stbuf.st_mtime, -1
+				};
+
+				(void) check_prefix(&name, &dir, &component);
+				if (xhdr_flgs & _X_MTIME)
+					mtime = Xtarhdr.x_mtime;
+				pax_record_mtime(name, mtime);
+			}
+#endif
 			setbytes_to_skip(&stbuf, ret);
 			passtape();		/* skip the file data */
 			if (term)
@@ -1357,8 +1454,17 @@ dorep(char *argv[])
 		exit(1);
 	}
 
+#ifndef PAX
 	(void) strcpy(wdir, origdir);
+#endif
 
+#ifdef PAX
+	while (!term && pax_next_file(file, PATH_MAX, &dereference)) {
+		cp = cp2 = file;
+		hflag = dereference;
+		if (!pax_rename(file, member, sizeof (member), true))
+			continue;
+#else
 	while ((*argv || fp) && !term) {
 		if (fp || (strcmp(*argv, "-I") == 0)) {
 			if (fp == NULL) {
@@ -1388,6 +1494,8 @@ dorep(char *argv[])
 		} else
 			cp = cp2 = strcpy(file, *argv++);
 
+#endif
+
 		/*
 		 * point cp2 to the last '/' in file, but not
 		 * to a trailing '/'
@@ -1416,18 +1524,42 @@ dorep(char *argv[])
 
 		parent = getcwd(tempdir, (sizeof (tempdir)));
 
+#ifdef PAX
+		reset_atime = pax_reset_atime && fstatat(AT_FDCWD, cp2,
+		    &source, hflag ? 0 : AT_SYMLINK_NOFOLLOW) == 0 &&
+		    S_ISREG(source.st_mode);
+		archtype = putfile(member, cp2, parent, NULL, NORMAL_FILE,
+		    LEV0, SYMLINK_LEV0);
+#else
 		archtype = putfile(file, cp2, parent, NULL, NORMAL_FILE,
 		    LEV0, SYMLINK_LEV0);
+#endif
 
 #if defined(O_XATTR)
 		if (!exitflag) {
 			if ((atflag || saflag) &&
 			    (archtype == PUT_NOTAS_LINK)) {
+#ifdef PAX
+				xattrs_put(member, cp2, parent, NULL);
+#else
 				xattrs_put(file, cp2, parent, NULL);
+#endif
 			}
 		}
 #endif
 
+#ifdef PAX
+		if (reset_atime) {
+			struct timespec times[2] = {
+				source.st_atim, { .tv_nsec = UTIME_OMIT }
+			};
+
+			if (utimensat(AT_FDCWD, cp2, times, 0) < 0) {
+				vperror(0, "%s", file);
+				Errflg = 1;
+			}
+		}
+#endif
 		if (tar_chdir(origdir) < 0)
 			vperror(0, gettext("cannot change back?: %s"), origdir);
 
@@ -1445,6 +1577,9 @@ dorep(char *argv[])
 
 	putempty((blkcnt_t)2);
 	flushtape();
+#ifdef PAX
+	pax_volume_finish(mt);
+#endif
 	closevol();	/* SP-1 */
 	if (linkerrok == 1)
 		for (; ihead != NULL; ihead = ihead->nextp) {
@@ -1508,18 +1643,23 @@ static void
 getdir(void)
 {
 	struct stat *sp;
+	ulong_t uid = 0, gid = 0;
 #ifdef EUC
 	static int warn_chksum_sign = 0;
 #endif /* EUC */
 
 top:
 	readtape((char *)&dblock);
-	if (dblock.dbuf.name[0] == '\0')
+	if (dblock.dbuf.name[0] == '\0') {
+		Xhdrflag = 0;
 		return;
+	}
 	sp = &stbuf;
 	(void) sscanf(dblock.dbuf.mode, "%8lo", &Gen.g_mode);
-	(void) sscanf(dblock.dbuf.uid, "%8lo", (ulong_t *)&Gen.g_uid);
-	(void) sscanf(dblock.dbuf.gid, "%8lo", (ulong_t *)&Gen.g_gid);
+	(void) sscanf(dblock.dbuf.uid, "%8lo", &uid);
+	(void) sscanf(dblock.dbuf.gid, "%8lo", &gid);
+	Gen.g_uid = uid;
+	Gen.g_gid = gid;
 	(void) sscanf(dblock.dbuf.size, "%12" FMT_off_t_o, &Gen.g_filesz);
 	(void) sscanf(dblock.dbuf.mtime, "%12lo", (ulong_t *)&Gen.g_mtime);
 	(void) sscanf(dblock.dbuf.chksum, "%8o", &Gen.g_cksum);
@@ -1560,16 +1700,22 @@ top:
 		}
 	}
 
-	if ((dblock.dbuf.typeflag == 'X') || (dblock.dbuf.typeflag == 'L')) {
-		Xhdrflag = 1;	/* Currently processing extended header */
-	} else {
-		Xhdrflag = 0;
-	}
+	Xhdrflag = (dblock.dbuf.typeflag == 'X' ||
+	    dblock.dbuf.typeflag == 'L');
+#ifdef PAX
+	if (dblock.dbuf.typeflag == 'x' || dblock.dbuf.typeflag == 'g')
+		Xhdrflag = 1;
+#endif
 
 	sp->st_uid = Gen.g_uid;
 	sp->st_gid = Gen.g_gid;
 	sp->st_size = Gen.g_filesz;
 	sp->st_mtime = Gen.g_mtime;
+	sp->st_mtim.tv_nsec = 0;
+#ifdef PAX
+	sp->st_atim.tv_sec = -1;
+	sp->st_atim.tv_nsec = 0;
+#endif
 	chksum = Gen.g_cksum;
 
 	if (dblock.dbuf.extno != '\0') {	/* split file? */
@@ -1692,9 +1838,17 @@ passtape(void)
 	 *  directory(5), and FIFO(6) do not have data blocks associated
 	 *  with them so just skip reading the data block.
 	 */
-	if (dblock.dbuf.typeflag == '1' || dblock.dbuf.typeflag == '2' ||
-	    dblock.dbuf.typeflag == '3' || dblock.dbuf.typeflag == '4' ||
-	    dblock.dbuf.typeflag == '5' || dblock.dbuf.typeflag == '6')
+	if (dblock.dbuf.typeflag == '1') {
+#ifdef PAX
+		if ((xhdr_flgs & _X_POSIX) == 0)
+			return;
+#else
+		return;
+#endif
+	}
+	if (dblock.dbuf.typeflag == '2' || dblock.dbuf.typeflag == '3' ||
+	    dblock.dbuf.typeflag == '4' || dblock.dbuf.typeflag == '5' ||
+	    dblock.dbuf.typeflag == '6')
 		return;
 	blocks = TBLOCKS(stbuf.st_size);
 
@@ -1840,7 +1994,12 @@ putfile(char *longname, char *shortname, char *parent, attr_data_t *attrinfo,
 	int i;
 	int split;
 	int dirfd = -1;
+#ifdef PAX
+	/* Do not emit attributes after a skipped file. */
+	int rc = PUT_AS_LINK;
+#else
 	int rc = PUT_NOTAS_LINK;
+#endif
 	int archtype = 0;
 	int rw_sysattr = 0;
 	char newparent[PATH_MAX + MAXNAMLEN + 1];
@@ -1946,6 +2105,11 @@ putfile(char *longname, char *shortname, char *parent, attr_data_t *attrinfo,
 		goto out;
 	}
 
+#ifdef PAX
+	if (pax_update && !cflag && filetype == NORMAL_FILE &&
+	    !pax_newer(longname, stbuf.st_mtim))
+		goto out;
+#endif
 	if (tfile != NULL && checkupdate(longname) == 0) {
 		goto out;
 	}
@@ -2142,6 +2306,9 @@ putfile(char *longname, char *shortname, char *parent, attr_data_t *attrinfo,
 			(void) sprintf(dblock.dbuf.chksum, "%07o",
 			    checksum(&dblock));
 
+#ifdef PAX
+			pax_tar_verbose(longname, longattrname, rw_sysattr);
+#endif
 			(void) writetbuf((char *)&dblock, 1);
 		}
 		if (vflag) {
@@ -2173,6 +2340,10 @@ putfile(char *longname, char *shortname, char *parent, attr_data_t *attrinfo,
 		 * attributes.  There can be no attributes on attributes or
 		 * directories within the attributes hidden directory hierarchy.
 		 */
+#ifdef PAX
+		/* pax_next_file walks the hierarchy itself. */
+		break;
+#endif
 		if (filetype == XATTR_FILE)
 			break;
 
@@ -2302,6 +2473,9 @@ putfile(char *longname, char *shortname, char *parent, attr_data_t *attrinfo,
 			if (build_dblock(name, filetmp, '2', filetype, &stbuf,
 			    stbuf.st_dev, prefix) != 0)
 				goto out;
+#ifdef PAX
+		pax_tar_verbose(longname, longattrname, rw_sysattr);
+#endif
 		(void) writetbuf((char *)&dblock, 1);
 		/*
 		 * No acls for symlinks: mode is always 777
@@ -2322,6 +2496,9 @@ putfile(char *longname, char *shortname, char *parent, attr_data_t *attrinfo,
 
 		blocks = TBLOCKS(stbuf.st_size);
 
+#ifdef PAX
+		pax_link_target = NULL;
+#endif
 		if (put_link(name, longname, shortname, longattrname,
 		    prefix, filetype, '1') == 0) {
 			(void) close(infile);
@@ -2346,10 +2523,33 @@ putfile(char *longname, char *shortname, char *parent, attr_data_t *attrinfo,
 		}
 		dlog("putfile: %s wants %" FMT_blkcnt_t " blocks\n", longname,
 		    blocks);
+#ifdef PAX
+		char *holes = NULL;
+		int header_error;
+
+		if (Eflag && filetype == NORMAL_FILE &&
+		    !pax_delete_keyword("SUN.holesdata"))
+			holes = pax_sparse_header(infile, stbuf.st_size);
+		pax_holes_output = holes;
+		if (pax_link_target != NULL) {
+			xhdr_flgs |= _X_SIZE;
+			Xtarhdr.x_filesz = stbuf.st_size;
+			header_error = chk_path_build(name, longname,
+			    pax_link_target, prefix, '1', filetype);
+		} else {
+			header_error = build_dblock(name, tchar, '0', filetype,
+			    &stbuf, stbuf.st_dev, prefix);
+		}
+		pax_holes_output = NULL;
+		free(holes);
+		if (header_error != 0)
+			goto out;
+#else
 		if (build_dblock(name, tchar, '0', filetype,
 		    &stbuf, stbuf.st_dev, prefix) != 0) {
 			goto out;
 		}
+#endif
 		if (vflag) {
 			if (NotTape) {
 				dlog("seek = %" FMT_blkcnt_t "K\n", K(tapepos));
@@ -2379,6 +2579,9 @@ putfile(char *longname, char *shortname, char *parent, attr_data_t *attrinfo,
 		 * build_dblock().
 		 */
 		(void) sprintf(dblock.dbuf.chksum, "%07o", checksum(&dblock));
+#ifdef PAX
+		pax_tar_verbose(longname, longattrname, rw_sysattr);
+#endif
 		hint = writetbuf((char *)&dblock, 1);
 		maxread = max(min(stbuf.st_blksize, stbuf.st_size),
 		    (nblock * TBLOCK));
@@ -2462,6 +2665,9 @@ putfile(char *longname, char *shortname, char *parent, attr_data_t *attrinfo,
 		(void) sprintf(dblock.dbuf.chksum, "%07o", checksum(&dblock));
 		dblock.dbuf.typeflag = '6';
 
+#ifdef PAX
+		pax_tar_verbose(longname, longattrname, rw_sysattr);
+#endif
 		(void) writetbuf((char *)&dblock, 1);
 		break;
 	case S_IFCHR:
@@ -2509,6 +2715,9 @@ putfile(char *longname, char *shortname, char *parent, attr_data_t *attrinfo,
 		(void) sprintf(dblock.dbuf.chksum, "%07o", checksum(&dblock));
 		dblock.dbuf.typeflag = '3';
 
+#ifdef PAX
+		pax_tar_verbose(longname, longattrname, rw_sysattr);
+#endif
 		(void) writetbuf((char *)&dblock, 1);
 		break;
 	case S_IFBLK:
@@ -2557,6 +2766,9 @@ putfile(char *longname, char *shortname, char *parent, attr_data_t *attrinfo,
 		(void) sprintf(dblock.dbuf.chksum, "%07o", checksum(&dblock));
 		dblock.dbuf.typeflag = '4';
 
+#ifdef PAX
+		pax_tar_verbose(longname, longattrname, rw_sysattr);
+#endif
 		(void) writetbuf((char *)&dblock, 1);
 		break;
 	default:
@@ -2567,6 +2779,11 @@ putfile(char *longname, char *shortname, char *parent, attr_data_t *attrinfo,
 		Errflg = 1;
 		goto out;
 	}
+
+#ifdef PAX
+	if (!S_ISLNK(stbuf.st_mode))
+		rc = PUT_NOTAS_LINK;
+#endif
 
 out:
 	if ((dirfd != -1) && (filetype != XATTR_FILE)) {
@@ -2952,11 +3169,12 @@ doxtract(char *argv[])
 	attr_data_t *attrinfo = NULL;	/* attribute info */
 	acl_t	*aclp = NULL;	/* acl info */
 	char dot[] = ".";		/* dirp for using realpath */
-	timestruc_t	time_zero;	/* used for call to doDirTimes */
+	tar_times_t	archive_times;
 	int		dircreate;
 	int convflag;
-	time_zero.tv_sec = 0;
-	time_zero.tv_nsec = 0;
+#ifdef PAX
+	bool skip_base = false;
+#endif
 
 	/* reset Trusted Extensions variables */
 	rpath_flag = 0;
@@ -3034,6 +3252,17 @@ doxtract(char *argv[])
 		if (dirfd != -1)
 			(void) close(dirfd);
 
+#ifdef PAX
+		if (xattrp == NULL) {
+			skip_base = pax_skip_existing(namep, &stbuf);
+			if (skip_base && dblock.dbuf.typeflag != 'A')
+				pax_report_existing(namep);
+		}
+		if (skip_base) {
+			passtape();
+			continue;
+		}
+#endif
 		(void) strcpy(&dirname[0], namep);
 		dircreate = checkdir(&dirname[0]);
 
@@ -3100,6 +3329,17 @@ doxtract(char *argv[])
 #endif
 		}
 
+#ifdef PAX
+		if (dblock.dbuf.typeflag == '1' && xattrp == NULL &&
+		    pax_has_transforms) {
+			char target[PATH_MAX];
+
+			if (!pax_rename(templink, target, sizeof (target),
+			    false))
+				target[0] = '\0';
+			(void) strlcpy(templink, target, sizeof (templink));
+		}
+#endif
 		if (Fflag) {
 			if (checkf(namep, is_directory(namep), Fflag) == 0) {
 				passtape();
@@ -3111,7 +3351,21 @@ doxtract(char *argv[])
 			passtape();
 			continue;
 		}
+#ifdef PAX
+		if (dblock.dbuf.typeflag != 'A')
+			pax_tar_verbose(namep,
+			    xattrp == NULL ? NULL : xattrapath, rw_sysattr);
+#endif
 		if (once) {
+#ifdef PAX
+			checkflag = strcmp(dblock.dbuf.magic, magic_type) == 0 ?
+			    1 : 2;
+			pflag = pax_preserve_mode;
+			oflag = !pax_preserve_owner;
+			Oumask = umask(0);
+			(void) umask(Oumask);
+			once = 0;
+#else
 			if (strcmp(dblock.dbuf.magic, magic_type) == 0) {
 				if (geteuid() == (uid_t)0) {
 					checkflag = 1;
@@ -3134,7 +3388,15 @@ doxtract(char *argv[])
 				}
 				once = 0;
 			}
+#endif
 		}
+
+#ifdef PAX
+		if (!pax_preserve_owner) {
+			stbuf.st_mode &= ~(S_ISUID | S_ISGID);
+			Gen.g_mode &= ~(S_ISUID | S_ISGID);
+		}
+#endif
 
 #if defined(O_XATTR)
 		/*
@@ -3174,7 +3436,11 @@ doxtract(char *argv[])
 			 * directory is transient.
 			 */
 			if (attrinfo->attr_parent == NULL) {
-				if (fchownat(dirfd, ".", stbuf.st_uid,
+				if (
+#ifdef PAX
+				    pax_preserve_owner &&
+#endif
+				    fchownat(dirfd, ".", stbuf.st_uid,
 				    stbuf.st_gid, 0) != 0) {
 					vperror(0, gettext(
 					    "%s%s%s: failed to set ownership "
@@ -3395,6 +3661,17 @@ doxtract(char *argv[])
 #endif
 
 			if (error < 0) {
+#ifdef PAX
+				if (xattrp == NULL && (xhdr_flgs & _X_POSIX) &&
+				    (stbuf.st_size > 0 ||
+				    (xhdr_flgs & _X_SIZE))) {
+					dblock.dbuf.typeflag = '0';
+					templink[0] = '\0';
+					stbuf.st_mode |= S_IFREG;
+					goto regular_file;
+				}
+				Errflg = 1;
+#endif
 				(void) fprintf(stderr, gettext(
 				    "tar: %s%s%s: cannot link\n"),
 				    namep, (xattr_linkp != NULL) ?
@@ -3415,6 +3692,10 @@ doxtract(char *argv[])
 				    gettext(" attribute ") : "",
 				    (xattr_linkp != NULL) ? xattrapath : "");
 			xcnt++;		/* increment # files extracted */
+#ifdef PAX
+			if (xhdr_flgs & _X_POSIX)
+				passtape();
+#endif
 #if defined(O_XATTR)
 			if (xattrp != NULL) {
 				free(xattrhead);
@@ -3427,7 +3708,9 @@ doxtract(char *argv[])
 		}
 
 		/* REGULAR FILES */
-
+#ifdef PAX
+regular_file:
+#endif
 		if (convtoreg(stbuf.st_size)) {
 			convflag = 1;
 			if (errflag) {
@@ -3570,9 +3853,21 @@ doxtract(char *argv[])
 			continue;
 		}
 filedone:
+		archive_times.mtime = stbuf.st_mtim;
+#ifdef PAX
+		archive_times.atime.tv_sec = 0;
+		archive_times.atime.tv_nsec = UTIME_OMIT;
+		if (pax_read_atime && (xhdr_flgs & _X_ATIME))
+			archive_times.atime = stbuf.st_atim;
+		if (mflag)
+			archive_times.mtime.tv_nsec = UTIME_OMIT;
+		if (!symflag && (!mflag ||
+		    archive_times.atime.tv_nsec != UTIME_OMIT)) {
+#else
 		if (mflag == 0 && !symflag) {
+#endif
 			if (dir)
-				doDirTimes(namep, stbuf.st_mtim);
+				doDirTimes(namep, archive_times);
 
 			else
 #if defined(O_XATTR)
@@ -3589,13 +3884,13 @@ filedone:
 					 */
 					if (!rw_sysattr && (Hiddendir == 0)) {
 						setPathTimes(dirfd, comp,
-						    stbuf.st_mtim);
+						    archive_times);
 					}
 				} else
 					setPathTimes(dirfd, comp,
-					    stbuf.st_mtim);
+					    archive_times);
 #else
-				setPathTimes(dirfd, comp, stbuf.st_mtim);
+				setPathTimes(dirfd, comp, archive_times);
 #endif
 		}
 
@@ -3835,7 +4130,7 @@ filedone:
 	 *  stack.
 	 */
 
-	doDirTimes(NULL, time_zero);
+	doDirTimes(NULL, (tar_times_t) { 0 });
 
 #if defined(O_XATTR)
 		if (xattrp != NULL) {
@@ -3880,11 +4175,31 @@ xblocks(int issysattr, off_t bytes, int ofile)
 	size_t bytesread;
 	size_t piosize;		/* preferred I/O size */
 	struct stat tsbuf;
+#ifdef PAX
+	const char *holes;
+	pax_sparse_t *sparse = NULL;
+	off_t offset = 0;
+#endif
 
 	/* Don't need to do anything if this is a zero size file */
 	if (bytes <= 0) {
 		return (0);
 	}
+
+#ifdef PAX
+	holes = pax_get_xheader("SUN.holesdata");
+	if (!issysattr && xattrp == NULL && extno == 0 &&
+	    holes != NULL && *holes != '\0') {
+		sparse = pax_sparse_open(holes, bytes);
+		if (sparse == NULL) {
+			(void) fprintf(stderr, gettext(
+			    "tar: invalid SUN.holesdata extended header\n"));
+			Errflg = 1;
+		} else if (ftruncate(ofile, bytes) < 0) {
+			vperror(2, gettext("cannot set sparse file size"));
+		}
+	}
+#endif
 
 	/*
 	 * To figure out the size of the buffer used to accumulate data
@@ -3935,7 +4250,19 @@ xblocks(int issysattr, off_t bytes, int ofile)
 			readtape(buf + bytesread);
 		}
 
+#ifdef PAX
+		int status;
+
+		if (sparse != NULL)
+			status = pax_sparse_write(sparse, ofile, buf, maxwrite,
+			    offset);
+		else
+			status = write(ofile, buf, maxwrite) < 0 ? -1 : 0;
+		offset += maxwrite;
+		if (status < 0) {
+#else
 		if (write(ofile, buf, maxwrite) < 0) {
+#endif
 			int saveerrno = errno;
 
 			if (xhdr_flgs & _X_PATH)
@@ -3979,6 +4306,10 @@ xblocks(int issysattr, off_t bytes, int ofile)
 		}
 	}
 	free(buf);
+#ifdef PAX
+	if (sparse != NULL)
+		pax_sparse_close(sparse);
+#endif
 
 	return (0);
 }
@@ -4172,6 +4503,57 @@ dotable(char *argv[])
 		if (dblock.dbuf.typeflag != 'A')
 			++tcnt;
 
+#ifdef PAX
+		if (dblock.dbuf.typeflag == 'A') {
+			aclchar = '+';
+			passtape();
+			continue;
+		}
+		if (xhdr_flgs & _X_LINKPATH)
+			(void) strlcpy(templink, Xtarhdr.x_linkpath,
+			    sizeof (templink));
+		else
+			(void) snprintf(templink, sizeof (templink), "%.*s",
+			    NAMSIZ, dblock.dbuf.linkname);
+		stbuf.st_rdev = 0;
+		stbuf.st_nlink = dblock.dbuf.typeflag == '1' ? 2 : 0;
+		if (dblock.dbuf.typeflag == '1')
+			stbuf.st_mode |= S_IFREG;
+		if (S_ISCHR(stbuf.st_mode) || S_ISBLK(stbuf.st_mode))
+			stbuf.st_rdev = makedev(Gen.g_devmajor, Gen.g_devminor);
+		if (pax_list_custom()) {
+			char field[PRESIZ + 1];
+
+			(void) snprintf(field, sizeof (field), "%.*s",
+			    (int)sizeof (dblock.dbuf.magic), dblock.dbuf.magic);
+			pax_add_xheader("magic", field, false);
+			(void) snprintf(field, sizeof (field), "%.*s",
+			    (int)sizeof (dblock.dbuf.version),
+			    dblock.dbuf.version);
+			pax_add_xheader("version", field, false);
+			(void) snprintf(field, sizeof (field), "%.*s",
+			    PRESIZ, dblock.dbuf.prefix);
+			pax_add_xheader("prefix", field, false);
+			(void) snprintf(field, sizeof (field), "%c",
+			    dblock.dbuf.typeflag);
+			pax_add_xheader("typeflag", field, false);
+			(void) snprintf(field, sizeof (field), "%u",
+			    Gen.g_cksum);
+			pax_add_xheader("chksum", field, false);
+		}
+		pax_list_member(namep, &stbuf, templink,
+		    dblock.dbuf.typeflag == '1',
+		    xattrp == NULL ? NULL : attrinfo->attr_path,
+		    xattrp != NULL && attrinfo->attr_rw_sysattr);
+		passtape();
+		if (xattrp != NULL) {
+			free(xattrhead);
+			xattrp = NULL;
+			xattr_linkp = NULL;
+			xattrhead = NULL;
+		}
+		continue;
+#endif
 		if (Fflag) {
 			if (checkf(namep, is_directory(namep), Fflag) == 0) {
 				passtape();
@@ -4572,8 +4954,20 @@ resugname(int dirfd,	/* dir fd file resides in */
 		duid = sp->st_uid;
 		dgid = sp->st_gid;
 	}
-	if ((checkflag == 1) || (checkflag == 2))
+	if ((checkflag == 1) || (checkflag == 2)) {
+#ifdef PAX
+		if (fchownat(dirfd, name, duid, dgid, symflag) < 0) {
+			vperror(0, "%s", name);
+			Errflg = 1;
+			if (!symflag)
+				(void) fchmodat(dirfd, name,
+				    sp->st_mode & (POSIXMODES &
+				    ~(S_ISUID | S_ISGID)), 0);
+		}
+#else
 		(void) fchownat(dirfd, name, duid, dgid, symflag);
+#endif
+	}
 }
 
 /*ARGSUSED*/
@@ -4934,6 +5328,9 @@ done(int n)
 	 */
 	if (comp_pid != 0)
 		wait_pid(comp_pid);
+#ifdef PAX
+	n = pax_result(n);
+#endif
 	exit(n);
 }
 
@@ -5105,10 +5502,21 @@ noseek:
 #endif
 }
 
+#ifdef PAX
+#define	archive_read	pax_volume_read
+#define	archive_write	pax_volume_write
+#else
+#define	archive_read	read
+#define	archive_write	write
+#endif
+
 static void
 readtape(char *buffer)
 {
 	int i, j;
+#ifdef PAX
+	bool volume = pax_volume_active() && !rflag;
+#endif
 
 	++tapepos;
 	if (recno >= nblock || first) {
@@ -5125,7 +5533,11 @@ readtape(char *buffer)
 		} else
 			j = nblock;
 
-		if ((i = read(mt, tbuf, TBLOCK*j)) < 0) {
+#ifdef PAX
+		if (volume)
+			j = PAX_VOLUME_RECORD / TBLOCK;
+#endif
+		if ((i = archive_read(mt, tbuf, TBLOCK*j)) < 0) {
 			(void) fprintf(stderr, gettext(
 			    "tar: tape read error\n"));
 			done(3);
@@ -5148,7 +5560,11 @@ readtape(char *buffer)
 			} else if (!first && (!rflag || NotTape)) {
 				mterr("read", 0, 2);
 			}
-		} else if ((!first || Bflag) && i != TBLOCK*j) {
+		} else if (
+#ifdef PAX
+		    volume ? (i % TBLOCK != 0) :
+#endif
+		    ((!first || Bflag) && i != TBLOCK*j)) {
 			/*
 			 * Short read - try to get the remaining bytes.
 			 */
@@ -5158,7 +5574,7 @@ readtape(char *buffer)
 			int r;
 
 			do {
-				if ((r = read(mt, b, remaining)) < 0) {
+				if ((r = archive_read(mt, b, remaining)) < 0) {
 					(void) fprintf(stderr,
 					    gettext("tar: tape read error\n"));
 					done(3);
@@ -5166,10 +5582,24 @@ readtape(char *buffer)
 				b += r;
 				remaining -= r;
 				i += r;
+#ifdef PAX
+				if (volume && i % TBLOCK == 0)
+					break;
+#endif
 			} while (remaining > 0 && r != 0);
 		}
+#ifdef PAX
+		if (!rflag && i > 0 && i < TBLOCK)
+			mterr("read", i, 2);
+		if (!rflag && i >= TBLOCK)
+			nblock = i / TBLOCK;
+#endif
 		if (first) {
-			if ((i % TBLOCK) != 0) {
+#ifdef PAX
+			if (rflag && i % TBLOCK != 0) {
+#else
+			if (i % TBLOCK != 0) {
+#endif
 				(void) fprintf(stderr, gettext(
 				    "tar: tape blocksize error\n"));
 				done(3);
@@ -5212,7 +5642,7 @@ writetbuf(char *buffer, int n)
 	tapepos += n;		/* output block count */
 
 	if (recno >= nblock) {
-		i = write(mt, (char *)tbuf, TBLOCK*nblock);
+		i = archive_write(mt, (char *)tbuf, TBLOCK*nblock);
 		if (i != TBLOCK*nblock)
 			mterr("write", i, 2);
 		recno = 0;
@@ -5225,7 +5655,7 @@ writetbuf(char *buffer, int n)
 	 *  residual to the tape buffer.
 	 */
 	while (recno == 0 && n >= nblock) {
-		i = (int)write(mt, buffer, TBLOCK*nblock);
+		i = (int)archive_write(mt, buffer, TBLOCK*nblock);
 		if (i != TBLOCK*nblock)
 			mterr("write", i, 2);
 		n -= nblock;
@@ -5236,7 +5666,7 @@ writetbuf(char *buffer, int n)
 		(void) memcpy((char *)&tbuf[recno++], buffer, TBLOCK);
 		buffer += TBLOCK;
 		if (recno >= nblock) {
-			i = (int)write(mt, (char *)tbuf, TBLOCK*nblock);
+			i = (int)archive_write(mt, (char *)tbuf, TBLOCK*nblock);
 			if (i != TBLOCK*nblock)
 				mterr("write", i, 2);
 			recno = 0;
@@ -5348,7 +5778,7 @@ flushtape(void)
 		dlog("writing out %" FMT_blkcnt_t " blocks of %" FMT_blkcnt_t
 		    " bytes\n", (blkcnt_t)(NotTape ? recno : nblock),
 		    (blkcnt_t)(NotTape ? recno : nblock) * TBLOCK);
-		if (write(mt, tbuf,
+		if (archive_write(mt, tbuf,
 		    (size_t)(NotTape ? recno : nblock) * TBLOCK) < 0) {
 			(void) fprintf(stderr, gettext(
 			    "tar: tape write error\n"));
@@ -5706,19 +6136,72 @@ mterr(char *operation, int i, int exitcode)
 	done(exitcode);
 }
 
+#ifdef PAX
+static bool
+pax_tar_rename(char **namep, char **dirp, char **component)
+{
+	static char member[PATH_MAX];
+	static char previous[PATH_MAX];
+	static char parent[PATH_MAX];
+	static char leaf[PATH_MAX];
+	static bool valid;
+	bool attribute = xattrp != NULL;
+	bool acl = dblock.dbuf.typeflag == 'A';
+
+	if (!pax_has_transforms)
+		return (true);
+	if ((!attribute && !acl && strcmp(previous, *namep) != 0) ||
+	    (acl && !attribute)) {
+		(void) strlcpy(previous, *namep, sizeof (previous));
+		valid = pax_rename(*namep, member, sizeof (member), !tflag);
+	} else if (attribute && strcmp(previous, *namep) != 0) {
+		valid = pax_rename(*namep, member, sizeof (member), false);
+	}
+	if (!valid)
+		return (false);
+	*namep = member;
+	if (attribute) {
+		*dirp = member;
+	} else {
+		get_parent(member, parent);
+		(void) strlcpy(leaf, member, sizeof (leaf));
+		chop_endslashes(leaf);
+		*dirp = parent;
+		*component = get_component(leaf);
+	}
+	return (true);
+}
+#endif
+
 static int
 wantit(char *argv[], char **namep, char **dirp, char **component,
     attr_data_t **attrinfo)
 {
+#ifndef PAX
 	char **cp;
+#endif
 	int gotit;		/* true if we've found a match */
 	int ret;
 
 top:
 	if (xhdr_flgs & _X_XHDR) {
 		xhdr_flgs = 0;
+#ifdef PAX
+		pax_clear_xheaders();
+#endif
 	}
 	getdir();
+#ifdef PAX
+	if (!endtape())
+		pax_archive_format(Xhdrflag ? "USTAR format archive extended" :
+		    strcmp(dblock.dbuf.magic, magic_type) == 0 ?
+		    "USTAR format archive" : "TAR format archive");
+	if (Xhdrflag == 0 && xhdr_flgs == 0 && !endtape()) {
+		pax_global_headers(false);
+		(void) pax_override_headers(false);
+		(void) pax_override_headers(true);
+	}
+#endif
 	if (Xhdrflag > 0) {
 		ret = get_xdata();
 		if (ret != 0) {	/* Xhdr items and regular header */
@@ -5814,6 +6297,10 @@ top:
 
 	gotit = 0;
 
+#ifdef PAX
+	gotit = pax_select(*namep, S_ISDIR(stbuf.st_mode),
+	    xattrp != NULL || dblock.dbuf.typeflag == 'A', &stbuf);
+#else
 	if ((Iflag && is_in_table(include_tbl, *namep)) ||
 	    (! Iflag && *argv == NULL)) {
 		gotit = 1;
@@ -5826,6 +6313,11 @@ top:
 		}
 	}
 
+#endif
+#ifdef PAX
+	if (gotit)
+		gotit = pax_tar_rename(namep, dirp, component);
+#endif
 	if (! gotit) {
 		passtape();
 		return (0);
@@ -6367,6 +6859,54 @@ getgidbyname(char *group)
  * the relevant information has been placed in the header block.
  */
 
+#ifdef PAX
+static void
+pax_write_header(bool global, const char *path)
+{
+	const char *name, *value;
+	size_t index = 0;
+	char fullname[MAXNAM + 1];
+
+	if (global)
+		xrec_offset = 0;
+	while (pax_next_keyword(&index, !global, &name, &value))
+		gen_string(name, value);
+	if (global && xrec_offset == 0)
+		return;
+
+	if (pax_header_name(path, global,
+	    global ? pax_volume_number() : xhdr_count, fullname,
+	    sizeof (fullname))) {
+		char *base = fullname;
+
+		if (strlen(fullname) > NAMSIZ) {
+			base = strrchr(fullname, '/');
+			if (base == NULL || base - fullname > PRESIZ ||
+			    strlen(base + 1) > NAMSIZ)
+				fatal(gettext(
+				    "extended header name is too long"));
+			*base++ = '\0';
+		}
+		(void) memset(xhdr_buf.dbuf.prefix, 0, PRESIZ);
+		(void) memset(xhdr_buf.dbuf.name, 0, NAMSIZ);
+		if (base != fullname)
+			(void) strncpy(xhdr_buf.dbuf.prefix, fullname, PRESIZ);
+		(void) strncpy(xhdr_buf.dbuf.name, base, NAMSIZ);
+	} else if (global) {
+		(void) snprintf(xhdr_buf.dbuf.name, NAMSIZ, "GlobalHead.%ld",
+		    (long)getpid());
+	}
+
+	xhdr_buf.dbuf.typeflag = global ? 'g' : 'x';
+	(void) sprintf(xhdr_buf.dbuf.size, "%011" FMT_off_t_o, xrec_offset);
+	(void) sprintf(xhdr_buf.dbuf.chksum, "%07o", checksum(&xhdr_buf));
+	(void) memset(xrec_ptr + xrec_offset, 0,
+	    TBLOCKS(xrec_offset) * TBLOCK - xrec_offset);
+	(void) writetbuf((char *)&xhdr_buf, 1);
+	(void) writetbuf(xrec_ptr, TBLOCKS(xrec_offset));
+}
+#endif
+
 static int
 build_dblock(
 	const char		*name,
@@ -6445,14 +6985,33 @@ build_dblock(
 			lastslash = name;
 		else
 			lastslash++;
-		(void) strcpy(xhdr_buf.dbuf.name, lastslash);
+		(void) strncpy(xhdr_buf.dbuf.name, lastslash, NAMSIZ);
 		(void) memset(xhdr_buf.dbuf.linkname, '\0', NAMSIZ);
 		(void) memset(xhdr_buf.dbuf.prefix, '\0', PRESIZ);
 		(void) strcpy(xhdr_buf.dbuf.prefix, xhdr_dirname);
 		xhdr_count++;
+#ifdef PAX
+		static bool wrote_global;
+
+		if (pax_posix_header && !wrote_global) {
+			union hblock saved = xhdr_buf;
+
+			pax_write_header(true, filename);
+			xhdr_buf = saved;
+			wrote_global = true;
+		}
+#endif
 		xrec_offset = 0;
 		gen_date("mtime", sp->st_mtim);
+#ifdef PAX
+		if (pax_times)
+			gen_date("atime", sp->st_atim);
+		if (pax_holes_output != NULL)
+			gen_string("SUN.holesdata", pax_holes_output);
+		xhdr_buf.dbuf.typeflag = pax_posix_header ? 'x' : 'X';
+#else
 		xhdr_buf.dbuf.typeflag = 'X';
+#endif
 		if (gen_utf8_names(filename) != 0)
 			return (1);
 
@@ -6481,12 +7040,20 @@ build_dblock(
 			if (xhdr_flgs & _X_UNAME)
 				gen_string("uname", Xtarhdr.x_uname);
 		}
+#ifdef PAX
+		if (pax_posix_header) {
+			pax_write_header(false, filename);
+			return (0);
+		}
+#endif
 		(void) sprintf(xhdr_buf.dbuf.size,
 		    "%011" FMT_off_t_o, xrec_offset);
 		(void) sprintf(xhdr_buf.dbuf.chksum, "%07o",
 		    checksum(&xhdr_buf));
 		(void) writetbuf((char *)&xhdr_buf, 1);
 		nblks = TBLOCKS(xrec_offset);
+		(void) memset(xrec_ptr + xrec_offset, 0,
+		    nblks * TBLOCK - xrec_offset);
 		(void) writetbuf(xrec_ptr, nblks);
 	}
 	return (0);
@@ -6529,8 +7096,8 @@ makeDir(char *name)
  *
  * Since all the elements of the directory "stack" share a common
  * prefix, we can make do with one string.  We keep only the current
- * directory path, with an associated array of mtime's. A negative
- * mtime means no mtime.
+ * directory path and its associated timestamps. A nanosecond value of -1
+ * marks positions that have no directory entry.
  *
  * This stack algorithm is not guaranteed to work for tapes created
  * with the 'r' function letter, but the vast majority of tapes with
@@ -6542,11 +7109,11 @@ makeDir(char *name)
  */
 
 static void
-doDirTimes(char *name, timestruc_t modTime)
+doDirTimes(char *name, tar_times_t times)
 {
 	static char dirstack[PATH_MAX+2];
 			/* Add spaces for the last slash and last NULL */
-	static timestruc_t	modtimes[PATH_MAX+1]; /* hash table */
+	static tar_times_t dirtimes[PATH_MAX + 1];
 	char *p = dirstack;
 	char *q = name;
 	char *savp;
@@ -6569,10 +7136,10 @@ doDirTimes(char *name, timestruc_t modTime)
 		 */
 
 		if (*p == '/')
-			if (modtimes[p - dirstack].tv_sec >= 0) {
+			if (dirtimes[p - dirstack].mtime.tv_nsec != -1) {
 				*p = '\0';	 /* zap the slash */
 				setPathTimes(AT_FDCWD, dirstack,
-				    modtimes[p - dirstack]);
+				    dirtimes[p - dirstack]);
 				*p = '/';
 			}
 		++p;
@@ -6593,7 +7160,7 @@ doDirTimes(char *name, timestruc_t modTime)
 		 */
 
 		while ((*p = *q++)) {	/* append the rest of the new dir */
-			modtimes[p - dirstack].tv_sec = -1;
+			dirtimes[p - dirstack].mtime.tv_nsec = -1;
 			p++;
 		}
 
@@ -6606,7 +7173,7 @@ doDirTimes(char *name, timestruc_t modTime)
 			*p = '\0';
 		}
 		/* overwrite the last one */
-		modtimes[p - dirstack - 1] = modTime;
+		dirtimes[p - dirstack - 1] = times;
 	}
 }
 
@@ -6617,9 +7184,17 @@ doDirTimes(char *name, timestruc_t modTime)
  */
 
 static void
-setPathTimes(int dirfd, char *path, timestruc_t modTime)
+setPathTimes(int dirfd, char *path, tar_times_t archived)
 {
+#ifdef PAX
+	struct timespec times[2] = { archived.atime, archived.mtime };
+	if (utimensat(dirfd, path, times, AT_SYMLINK_NOFOLLOW) < 0) {
+		vperror(0, gettext("can't set time on %s"), path);
+		Errflg = 1;
+	}
+#else
 	struct timeval timebuf[2];
+	timestruc_t modTime = archived.mtime;
 
 	/*
 	 * futimesat takes an array of two timeval structs.
@@ -6637,6 +7212,7 @@ setPathTimes(int dirfd, char *path, timestruc_t modTime)
 
 	if (futimesat(dirfd, path, timebuf) < 0)
 		vperror(0, gettext("can't set time on %s"), path);
+#endif
 }
 
 
@@ -6859,7 +7435,23 @@ write_ancillary(union hblock *dblockp, char *secinfo, int len, char hdrtype)
  */
 
 static int
-get_xdata(void)
+extended_name(const char *key, char **name, char *target,
+    const char *value, int limit)
+{
+	if (utf8_local(key, name, target, value, limit) == 0)
+		return (0);
+#ifdef PAX
+	if (pax_invalid_name(value, target, limit + 1,
+	    strcmp(key, "path") == 0 || strcmp(key, "linkpath") == 0)) {
+		*name = target;
+		return (0);
+	}
+#endif
+	return (1);
+}
+
+static int
+apply_xdata(const char *keyword, const char *value)
 {
 	struct keylist_pair {
 		int keynum;
@@ -6873,16 +7465,155 @@ get_xdata(void)
 					_X_SIZE, "size",
 					_X_UID, "uid",
 					_X_UNAME, "uname",
+#ifdef PAX
+					_X_ATIME, "atime",
+#endif
 					_X_MTIME, "mtime",
 					_X_LAST, "NULL" };
+	int i = 0;
+	int errors = 0;
+
+#ifdef PAX
+	if (pax_delete_keyword(keyword))
+		return (0);
+
+	if (pax_list_custom() || strncmp(keyword, "SUN.", 4) == 0) {
+		pax_add_xheader(keyword, value, dblock.dbuf.typeflag == 'g');
+		if (dblock.dbuf.typeflag != 'g')
+			xhdr_flgs |= _X_METADATA;
+	}
+#endif
+	while (keylist_pair[i].keynum != (int)_X_LAST) {
+		if (strcmp(keyword, keylist_pair[i].keylist) == 0)
+			break;
+		i++;
+	}
+#ifdef PAX
+	if (*value == '\0') {
+		if (keylist_pair[i].keynum != (int)_X_LAST)
+			xhdr_flgs &= ~(u_longlong_t)keylist_pair[i].keynum;
+		return (0);
+	}
+#endif
+	errno = 0;
+	switch (keylist_pair[i].keynum) {
+	case _X_DEVMAJOR:
+		Xtarhdr.x_devmajor = (major_t)strtoul(value, NULL, 0);
+		if (errno) {
+			(void) fprintf(stderr, gettext(
+			    "tar: Extended header major value error "
+			    "for file # %llu.\n"), xhdr_count);
+			errors++;
+		} else
+			xhdr_flgs |= _X_DEVMAJOR;
+		break;
+	case _X_DEVMINOR:
+		Xtarhdr.x_devminor = (minor_t)strtoul(value, NULL, 0);
+		if (errno) {
+			(void) fprintf(stderr, gettext(
+			    "tar: Extended header minor value error "
+			    "for file # %llu.\n"), xhdr_count);
+			errors++;
+		} else
+			xhdr_flgs |= _X_DEVMINOR;
+		break;
+	case _X_GID:
+		xhdr_flgs |= _X_GID;
+		Xtarhdr.x_gid = strtol(value, NULL, 0);
+		if ((errno) || (Xtarhdr.x_gid > UID_MAX)) {
+			(void) fprintf(stderr, gettext(
+			    "tar: Extended header gid value error "
+			    "for file # %llu.\n"), xhdr_count);
+			Xtarhdr.x_gid = GID_NOBODY;
+		}
+		break;
+	case _X_GNAME:
+		if (extended_name("gname", &Xtarhdr.x_gname,
+		    local_gname, value, _POSIX_NAME_MAX) == 0)
+			xhdr_flgs |= _X_GNAME;
+		break;
+	case _X_LINKPATH:
+		if (extended_name("linkpath", &Xtarhdr.x_linkpath,
+		    local_linkpath, value, PATH_MAX) == 0)
+			xhdr_flgs |= _X_LINKPATH;
+		else
+			errors++;
+		break;
+	case _X_PATH:
+		if (extended_name("path", &Xtarhdr.x_path,
+		    local_path, value, PATH_MAX) == 0)
+			xhdr_flgs |= _X_PATH;
+		else
+			errors++;
+		break;
+	case _X_SIZE:
+		Xtarhdr.x_filesz = strtoull(value, NULL, 0);
+		if (errno) {
+			(void) fprintf(stderr, gettext(
+			    "tar: Extended header invalid filesize "
+			    "for file # %llu.\n"), xhdr_count);
+			errors++;
+		} else
+			xhdr_flgs |= _X_SIZE;
+		break;
+	case _X_UID:
+		xhdr_flgs |= _X_UID;
+		Xtarhdr.x_uid = strtol(value, NULL, 0);
+		if ((errno) || (Xtarhdr.x_uid > UID_MAX)) {
+			(void) fprintf(stderr, gettext(
+			    "tar: Extended header uid value error "
+			    "for file # %llu.\n"), xhdr_count);
+			Xtarhdr.x_uid = UID_NOBODY;
+		}
+		break;
+	case _X_UNAME:
+		if (extended_name("uname", &Xtarhdr.x_uname,
+		    local_uname, value, _POSIX_NAME_MAX) == 0)
+			xhdr_flgs |= _X_UNAME;
+		break;
+#ifdef PAX
+	case _X_ATIME:
+		get_xtime(value, &Xtarhdr.x_atime);
+		if (errno == 0)
+			xhdr_flgs |= _X_ATIME;
+		break;
+#endif
+	case _X_MTIME:
+		get_xtime(value, &(Xtarhdr.x_mtime));
+		if (errno)
+			(void) fprintf(stderr, gettext(
+			    "tar: Extended header modification time "
+			    "value error for file # %llu.\n"),
+			    xhdr_count);
+		else
+			xhdr_flgs |= _X_MTIME;
+		break;
+	default:
+#ifndef PAX
+		(void) fprintf(stderr,
+		    gettext("tar:  unrecognized extended"
+		    " header keyword '%s'.  Ignored.\n"), keyword);
+#endif
+		break;
+	}
+
+	return (errors);
+}
+
+static int
+read_xdata(void)
+{
+
 	char		*lineloc;
-	int		length, i;
+	size_t		length;
 	char		*keyword, *value;
 	blkcnt_t	nblocks;
-	int		bufneeded;
+	size_t		bufneeded;
 	int		errors;
 
-	(void) memset(&Xtarhdr, 0, sizeof (Xtarhdr));
+	if (stbuf.st_size < 0 ||
+	    (uint64_t)stbuf.st_size > SIZE_MAX - TBLOCK)
+		fatal(gettext("invalid extended header size"));
 	xhdr_count++;
 	errors = 0;
 
@@ -6909,119 +7640,133 @@ get_xdata(void)
 			keyword = "path";
 			value = lineloc;
 		} else {
-			length = atoi(lineloc);
-			*(lineloc + length - 1) = '\0';
-			keyword = strchr(lineloc, ' ') + 1;
-			value = strchr(keyword, '=') + 1;
-			*(value - 1) = '\0';
-		}
-		i = 0;
-		lineloc += length;
-		while (keylist_pair[i].keynum != (int)_X_LAST) {
-			if (strcmp(keyword, keylist_pair[i].keylist) == 0)
+			char *end;
+			char *equal;
+			unsigned long record;
+
+			errno = 0;
+			record = strtoul(lineloc, &end, 10);
+			if (errno != 0 || end == lineloc || *end != ' ' ||
+			    record < 5 ||
+			    record > xrec_ptr + stbuf.st_size - lineloc ||
+			    end >= lineloc + record - 2 ||
+			    lineloc[record - 1] != '\n' ||
+			    memchr(lineloc, '\0', record) != NULL ||
+			    (equal = memchr(end + 1, '=',
+			    lineloc + record - 1 - (end + 1))) == NULL ||
+			    equal == end + 1) {
+				(void) fprintf(stderr, gettext(
+				    "tar: malformed extended header\n"));
+				errors++;
 				break;
-			i++;
-		}
-		errno = 0;
-		switch (keylist_pair[i].keynum) {
-		case _X_DEVMAJOR:
-			Xtarhdr.x_devmajor = (major_t)strtoul(value, NULL, 0);
-			if (errno) {
-				(void) fprintf(stderr, gettext(
-				    "tar: Extended header major value error "
-				    "for file # %llu.\n"), xhdr_count);
-				errors++;
-			} else
-				xhdr_flgs |= _X_DEVMAJOR;
-			break;
-		case _X_DEVMINOR:
-			Xtarhdr.x_devminor = (minor_t)strtoul(value, NULL, 0);
-			if (errno) {
-				(void) fprintf(stderr, gettext(
-				    "tar: Extended header minor value error "
-				    "for file # %llu.\n"), xhdr_count);
-				errors++;
-			} else
-				xhdr_flgs |= _X_DEVMINOR;
-			break;
-		case _X_GID:
-			xhdr_flgs |= _X_GID;
-			Xtarhdr.x_gid = strtol(value, NULL, 0);
-			if ((errno) || (Xtarhdr.x_gid > UID_MAX)) {
-				(void) fprintf(stderr, gettext(
-				    "tar: Extended header gid value error "
-				    "for file # %llu.\n"), xhdr_count);
-				Xtarhdr.x_gid = GID_NOBODY;
 			}
-			break;
-		case _X_GNAME:
-			if (utf8_local("gname", &Xtarhdr.x_gname,
-			    local_gname, value, _POSIX_NAME_MAX) == 0)
-				xhdr_flgs |= _X_GNAME;
-			break;
-		case _X_LINKPATH:
-			if (utf8_local("linkpath", &Xtarhdr.x_linkpath,
-			    local_linkpath, value, PATH_MAX) == 0)
-				xhdr_flgs |= _X_LINKPATH;
-			else
-				errors++;
-			break;
-		case _X_PATH:
-			if (utf8_local("path", &Xtarhdr.x_path,
-			    local_path, value, PATH_MAX) == 0)
-				xhdr_flgs |= _X_PATH;
-			else
-				errors++;
-			break;
-		case _X_SIZE:
-			Xtarhdr.x_filesz = strtoull(value, NULL, 0);
-			if (errno) {
-				(void) fprintf(stderr, gettext(
-				    "tar: Extended header invalid filesize "
-				    "for file # %llu.\n"), xhdr_count);
-				errors++;
-			} else
-				xhdr_flgs |= _X_SIZE;
-			break;
-		case _X_UID:
-			xhdr_flgs |= _X_UID;
-			Xtarhdr.x_uid = strtol(value, NULL, 0);
-			if ((errno) || (Xtarhdr.x_uid > UID_MAX)) {
-				(void) fprintf(stderr, gettext(
-				    "tar: Extended header uid value error "
-				    "for file # %llu.\n"), xhdr_count);
-				Xtarhdr.x_uid = UID_NOBODY;
-			}
-			break;
-		case _X_UNAME:
-			if (utf8_local("uname", &Xtarhdr.x_uname,
-			    local_uname, value, _POSIX_NAME_MAX) == 0)
-				xhdr_flgs |= _X_UNAME;
-			break;
-		case _X_MTIME:
-			get_xtime(value, &(Xtarhdr.x_mtime));
-			if (errno)
-				(void) fprintf(stderr, gettext(
-				    "tar: Extended header modification time "
-				    "value error for file # %llu.\n"),
-				    xhdr_count);
-			else
-				xhdr_flgs |= _X_MTIME;
-			break;
-		default:
-			(void) fprintf(stderr,
-			    gettext("tar:  unrecognized extended"
-			    " header keyword '%s'.  Ignored.\n"), keyword);
-			break;
+			length = record;
+			lineloc[length - 1] = '\0';
+			keyword = end + 1;
+			*equal = '\0';
+			value = equal + 1;
 		}
+		lineloc += length;
+		errors += apply_xdata(keyword, value);
 	}
 
-	getdir();	/* get regular header */
 	if (errors && errflag)
 		done(1);
 	else
 		if (errors)
 			Errflg = 1;
+	return (errors);
+}
+
+#ifdef PAX
+static int
+pax_override_headers(bool local)
+{
+	const char *name, *value;
+	size_t index = 0;
+	int errors = 0;
+
+	if (rflag)
+		return (0);
+	while (pax_next_keyword(&index, local, &name, &value))
+		errors += apply_xdata(name, value);
+	if (errors != 0)
+		Errflg = 1;
+	return (errors);
+}
+
+static void
+pax_global_headers(bool save)
+{
+	static struct xtar_hdr global;
+	static u_longlong_t flags;
+	static char path[PATH_MAX];
+	static char link[PATH_MAX];
+	static char uname[_POSIX_NAME_MAX + 1];
+	static char gname[_POSIX_NAME_MAX + 1];
+
+	if (!save) {
+		Xtarhdr = global;
+		xhdr_flgs = flags;
+		return;
+	}
+
+	global = Xtarhdr;
+	flags = xhdr_flgs;
+	if (flags & _X_PATH) {
+		(void) strlcpy(path, Xtarhdr.x_path, sizeof (path));
+		global.x_path = path;
+	}
+	if (flags & _X_LINKPATH) {
+		(void) strlcpy(link, Xtarhdr.x_linkpath, sizeof (link));
+		global.x_linkpath = link;
+	}
+	if (flags & _X_UNAME) {
+		(void) strlcpy(uname, Xtarhdr.x_uname, sizeof (uname));
+		global.x_uname = uname;
+	}
+	if (flags & _X_GNAME) {
+		(void) strlcpy(gname, Xtarhdr.x_gname, sizeof (gname));
+		global.x_gname = gname;
+	}
+}
+#endif
+
+static int
+get_xdata(void)
+{
+	int errors;
+
+#ifdef PAX
+	bool member_header = false;
+
+	pax_clear_xheaders();
+	pax_global_headers(false);
+	errors = 0;
+	do {
+		bool global = dblock.dbuf.typeflag == 'g';
+
+		if (!global && !member_header) {
+			errors += pax_override_headers(false);
+			member_header = true;
+		}
+		if (dblock.dbuf.typeflag == 'x')
+			xhdr_flgs |= _X_POSIX;
+		errors += read_xdata();
+		if (global)
+			pax_global_headers(true);
+		getdir();
+	} while (Xhdrflag > 0 && !endtape());
+	if (!endtape()) {
+		if (!member_header)
+			errors += pax_override_headers(false);
+		errors += pax_override_headers(true);
+	}
+#else
+	(void) memset(&Xtarhdr, 0, sizeof (Xtarhdr));
+	errors = read_xdata();
+	getdir();
+#endif
 	return (errors);
 }
 
@@ -7055,6 +7800,10 @@ load_info_from_xtarhdr(u_longlong_t flag, struct xtar_hdr *xhdrp)
 		Gen.g_filesz = xhdrp->x_filesz;
 		stbuf.st_size = xhdrp->x_filesz;
 	}
+#ifdef PAX
+	if (flag & _X_ATIME)
+		stbuf.st_atim = xhdrp->x_atime;
+#endif
 	if (flag & _X_MTIME) {
 		Gen.g_mtime = xhdrp->x_mtime.tv_sec;
 		stbuf.st_mtim.tv_sec = xhdrp->x_mtime.tv_sec;
@@ -7071,115 +7820,62 @@ load_info_from_xtarhdr(u_longlong_t flag, struct xtar_hdr *xhdrp)
 void
 gen_num(const char *keyword, const u_longlong_t number)
 {
-	char	save_val[ULONGLONG_MAX_DIGITS + 1];
-	int	len;
-	char	*curr_ptr;
+	char value[ULONGLONG_MAX_DIGITS + 1];
 
-	(void) sprintf(save_val, "%llu", number);
-	/*
-	 * len = length of entire line, including itself.  len will be
-	 * two digits.  So, add the string lengths plus the length of len,
-	 * plus a blank, an equal sign, and a newline.
-	 */
-	len = strlen(save_val) + strlen(keyword) + 5;
-	if (xrec_offset + len > xrec_size) {
-		if (((curr_ptr = realloc(xrec_ptr, 2 * xrec_size)) == NULL))
-			fatal(gettext(
-			    "cannot allocate extended header buffer"));
-		xrec_ptr = curr_ptr;
-		xrec_size *= 2;
-	}
-	(void) sprintf(&xrec_ptr[xrec_offset],
-	    "%d %s=%s\n", len, keyword, save_val);
-	xrec_offset += len;
+	(void) snprintf(value, sizeof (value), "%llu", number);
+	gen_string(keyword, value);
 }
-
-/*
- * gen_date creates a string from a keyword and a timestruc_t in the
- * format:  %d %s=%s\n
- * This is part of the extended header data record.
- * Currently, granularity is only microseconds, so the low-order three digits
- * will be truncated.
- */
 
 void
 gen_date(const char *keyword, const timestruc_t time_value)
 {
-	/* Allow for <seconds>.<nanoseconds>\n */
-	char	save_val[TIME_MAX_DIGITS + LONG_MAX_DIGITS + 2];
-	int	len;
-	char	*curr_ptr;
+	char value[TIME_MAX_DIGITS + LONG_MAX_DIGITS + 2];
 
-	(void) sprintf(save_val, "%ld", time_value.tv_sec);
-	len = strlen(save_val);
-	save_val[len] = '.';
-	(void) sprintf(&save_val[len + 1], "%9.9ld", time_value.tv_nsec);
-
-	/*
-	 * len = length of entire line, including itself.  len will be
-	 * two digits.  So, add the string lengths plus the length of len,
-	 * plus a blank, an equal sign, and a newline.
-	 */
-	len = strlen(save_val) + strlen(keyword) + 5;
-	if (xrec_offset + len > xrec_size) {
-		if (((curr_ptr = realloc(xrec_ptr, 2 * xrec_size)) == NULL))
-			fatal(gettext(
-			    "cannot allocate extended header buffer"));
-		xrec_ptr = curr_ptr;
-		xrec_size *= 2;
-	}
-	(void) sprintf(&xrec_ptr[xrec_offset],
-	    "%d %s=%s\n", len, keyword, save_val);
-	xrec_offset += len;
+#ifdef PAX
+	if (time_value.tv_sec < 0 && time_value.tv_nsec != 0) {
+		(void) snprintf(value, sizeof (value), "-%lu.%09ld",
+		    (unsigned long)-(time_value.tv_sec + 1),
+		    NANOSEC - time_value.tv_nsec);
+	} else
+#endif
+	(void) snprintf(value, sizeof (value), "%ld.%09ld", time_value.tv_sec,
+	    time_value.tv_nsec);
+	gen_string(keyword, value);
 }
-
-/*
- * gen_string creates a string from a keyword and a char * in the
- * format:  %d %s=%s\n
- * This is part of the extended header data record.
- */
 
 void
 gen_string(const char *keyword, const char *value)
 {
-	int	len;
-	char	*curr_ptr;
+	size_t body = strlen(keyword) + strlen(value) + 3;
+	size_t len = body + 1;
+	size_t digits;
+	size_t n;
+	size_t needed;
+	char *buf;
 
-	/*
-	 * len = length of entire line, including itself.  The character length
-	 * of len must be 1-4 characters, because the maximum size of the path
-	 * or the name is PATH_MAX, which is 1024.  So, assume 1 character
-	 * for len, one for the space, one for the "=", and one for the newline.
-	 * Then adjust as needed.
-	 */
-	/* LINTED constant expression */
-	assert(PATH_MAX <= 9996);
-	len = strlen(value) + strlen(keyword) + 4;
-	if (len > 997)
-		len += 3;
-	else if (len > 98)
-		len += 2;
-	else if (len > 9)
-		len += 1;
-	if (xrec_offset + len > xrec_size) {
-		if (((curr_ptr = realloc(xrec_ptr, 2 * xrec_size)) == NULL))
+#ifdef PAX
+	if (pax_delete_keyword(keyword))
+		return;
+#endif
+	do {
+		digits = 1;
+		for (n = len; n >= 10; n /= 10)
+			digits++;
+		if (len == body + digits)
+			break;
+		len = body + digits;
+	} while (1);
+
+	needed = xrec_offset + len + TBLOCK;
+	if (needed > xrec_size) {
+		if ((buf = realloc(xrec_ptr, needed)) == NULL)
 			fatal(gettext(
 			    "cannot allocate extended header buffer"));
-		xrec_ptr = curr_ptr;
-		xrec_size *= 2;
+		xrec_ptr = buf;
+		xrec_size = needed;
 	}
-#ifdef XHDR_DEBUG
-	if (strcmp(keyword+1, "name") != 0)
-#endif
-	(void) sprintf(&xrec_ptr[xrec_offset],
-	    "%d %s=%s\n", len, keyword, value);
-#ifdef XHDR_DEBUG
-	else {
-	len += 11;
-	(void) sprintf(&xrec_ptr[xrec_offset],
-	    "%d %s=%snametoolong\n", len, keyword, value);
-	}
-#endif
+	(void) snprintf(xrec_ptr + xrec_offset, len + 1, "%zu %s=%s\n",
+	    len, keyword, value);
 	xrec_offset += len;
 }
 
@@ -7188,18 +7884,19 @@ gen_string(const char *keyword, const char *value)
  */
 
 void
-get_xtime(char *value, timestruc_t *xtime)
+get_xtime(const char *value, timestruc_t *xtime)
 {
+#ifdef PAX
+	*xtime = pax_parse_time(value);
+#else
 	char nanosec[10];
-	char *period;
+	const char *period;
 	int i;
 
 	(void) memset(nanosec, '0', 9);
 	nanosec[9] = '\0';
 
 	period = strchr(value, '.');
-	if (period != NULL)
-		period[0] = '\0';
 	xtime->tv_sec = strtol(value, NULL, 10);
 	if (period == NULL)
 		xtime->tv_nsec = 0;
@@ -7208,6 +7905,7 @@ get_xtime(char *value, timestruc_t *xtime)
 		(void) strncpy(nanosec, period + 1, min(i, 9));
 		xtime->tv_nsec = strtol(nanosec, NULL, 10);
 	}
+#endif
 }
 
 /*
@@ -7256,7 +7954,7 @@ chk_path_build(
 
 static int
 utf8_local(
-	char		*option,
+	const char	*option,
 	char		**Xhdr_ptrptr,
 	char		*target,
 	const char	*source,
@@ -8045,6 +8743,14 @@ put_link(char *name, char *longname, char *component, char *longattrname,
 				break;
 			}
 		if (found) {
+#ifdef PAX
+			if (pax_linkdata && filetype == NORMAL_FILE &&
+			    type == '1') {
+				pax_link_target = lp->pathname;
+				lp->count--;
+				return (1);
+			}
+#endif
 #if defined(O_XATTR)
 			if (filetype == XATTR_FILE)
 				if (put_xattr_hdr(longname, component,
@@ -8063,6 +8769,9 @@ put_link(char *name, char *longname, char *component, char *longattrname,
 
 			if (mulvol && tapepos + 1 >= blocklim)
 				newvol();
+#ifdef PAX
+			pax_tar_verbose(longname, longattrname, false);
+#endif
 			(void) writetbuf((char *)&dblock, 1);
 			/*
 			 * write_ancillary() is not needed here.
@@ -8284,7 +8993,7 @@ read_xattr_hdr(attr_data_t **attrinfo)
 	(void) sscanf(xattrp->h_namesz, "%7d", &namelen);
 	if (link_len > 0)
 		xattr_linkp = (struct xattr_buf *)
-		    ((int)xattrp + (int)comp_len);
+		    ((char *)xattrp + comp_len);
 	else
 		xattr_linkp = NULL;
 
